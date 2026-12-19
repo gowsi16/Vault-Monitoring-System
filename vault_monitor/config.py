@@ -70,11 +70,16 @@ class AppPaths:
         for d in (self.data_dir, self.models_dir, self.snapshots_dir, self.logs_dir, self.db_path.parent):
             d.mkdir(parents=True, exist_ok=True)
 
+    def resolve_person_db_path(self) -> Path:
+        """Store permanent Re-ID identity DB alongside the main vault DB (isolated cleanly per workspace/test)."""
+        return self.db_path.parent / "vault_persons.db"
+
 
 @dataclass
 class AIConfig:
     detection_model: str = "yolo11n.pt"
     pose_model: str = "yolo11n-pose.pt"
+    seg_model: str = "yolo11n-seg.pt"
     tracker_type: Literal["bytetrack", "botsort"] = "bytetrack"
     track_buffer: int = 35
     device: str = "auto"  # 'auto', 'cpu', 'cuda:0'
@@ -83,6 +88,11 @@ class AIConfig:
     inference_fps: float = 10.0
     imgsz: int = 416
     use_pose_for_full_body: bool = False
+    reid_match_threshold: float = 0.78
+    reid_uncertain_threshold: float = 0.60
+    reid_margin_threshold: float = 0.06
+    detect_snap_min_frames: int = 4
+    recheck_interval_seconds: float = 3.0
 
 
 @dataclass
@@ -118,6 +128,8 @@ class SnapshotConfig:
     capture_vault_entry: bool = True
     capture_vault_exit: bool = True
     image_format: str = "png"
+    min_blur_variance: float = 25.0
+    retry_window_seconds: float = 2.0
 
 
 @dataclass

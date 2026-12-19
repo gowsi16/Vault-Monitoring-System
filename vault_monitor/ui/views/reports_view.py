@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDateEdit,
     QFileDialog,
     QFrame,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSplitter,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -36,6 +38,7 @@ class ReportsView(QWidget):
         super().__init__()
         self.coordinator = coordinator
         self._selected_run_id: int | None = None
+        self._last_reports_sig: object = None
         self._build_ui()
         self.refresh_data()
 
@@ -80,7 +83,6 @@ class ReportsView(QWidget):
         btn_excel.clicked.connect(self._export_excel)
         for b in (btn_refresh, btn_csv, btn_excel):
             b_lay.addWidget(b)
-        root.addWidget(bar)
 
         splitter = QSplitter(Qt.Vertical)
 
@@ -184,7 +186,86 @@ class ReportsView(QWidget):
         splitter.addWidget(inc_card)
         splitter.setSizes([210, 310, 180])
 
-        root.addWidget(splitter, 1)
+        self.tabs = QTabWidget()
+
+        # Tab 1: Existing Monitoring Sessions, Visits & Reconciliation
+        sessions_tab = QWidget()
+        s_tab_lay = QVBoxLayout(sessions_tab)
+        s_tab_lay.setContentsMargins(6, 6, 6, 6)
+        s_tab_lay.setSpacing(8)
+        s_tab_lay.addWidget(bar)
+        s_tab_lay.addWidget(splitter, 1)
+        self.tabs.addTab(sessions_tab, "Sessions & Reports")
+
+        # Tab 2: Final Entry/Exit Event Report (Section 10)
+        self.tabs.addTab(self._build_identity_report_tab(), "Final Event Report")
+
+        root.addWidget(self.tabs, 1)
+
+    def _build_identity_report_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(8)
+
+        bar = QFrame()
+        bar.setObjectName("Card")
+        b_lay = QHBoxLayout(bar)
+        b_lay.setContentsMargins(12, 8, 12, 8)
+        b_lay.setSpacing(8)
+
+        self.report_search_edit = QLineEdit()
+        self.report_search_edit.setPlaceholderText("Filter by Person ID, Event Type, Verification Status...")
+        self.report_search_edit.textChanged.connect(self._refresh_identity_reports)
+        b_lay.addWidget(self.report_search_edit, 1)
+
+        self.report_type_combo = QComboBox()
+        self.report_type_combo.addItem("All Entry & Exit Events", "")
+        for et in ("VAULT ENTRY", "VAULT EXIT", "OUTSIDE ENTRY", "OUTSIDE EXIT"):
+            self.report_type_combo.addItem(et, et)
+        self.report_type_combo.currentIndexChanged.connect(self._refresh_identity_reports)
+        b_lay.addWidget(self.report_type_combo)
+
+        btn_view = QPushButton("View Snapshot")
+        btn_view.setObjectName("PrimaryButton")
+        btn_view.clicked.connect(self._view_selected_report_snapshot)
+        btn_csv = QPushButton("Export CSV")
+        btn_csv.clicked.connect(self._export_identity_csv)
+        btn_xls = QPushButton("Export Excel (.xls)")
+        btn_xls.setObjectName("SuccessButton")
+        btn_xls.clicked.connect(self._export_identity_excel)
+        for w in (btn_view, btn_csv, btn_xls):
+            b_lay.addWidget(w)
+        lay.addWidget(bar)
+
+        card = QFrame()
+        card.setObjectName("Card")
+        c_lay = QVBoxLayout(card)
+        self.identity_report_table = QTableWidget(0, 12)
+        self.identity_report_table.setHorizontalHeaderLabels(
+            [
+                "Event ID",
+                "Timestamp",
+                "Camera",
+                "Event Type",
+                "Permanent Person ID",
+                "Temp Tracker ID",
+                "Snapshot",
+                "Segmentation",
+                "Similarity",
+                "Verification Status",
+                "Prev Vault Status",
+                "Updated Vault Status",
+            ]
+        )
+        self.identity_report_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.identity_report_table.horizontalHeader().setStretchLastSection(True)
+        self.identity_report_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.identity_report_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.identity_report_table.cellDoubleClicked.connect(lambda _r, _c: self._view_selected_report_snapshot())
+        c_lay.addWidget(self.identity_report_table)
+        lay.addWidget(card, 1)
+        return tab
 
     def _clear_run_filter(self) -> None:
         self._selected_run_id = None
@@ -330,3 +411,113 @@ class ReportsView(QWidget):
             ]
             for c, v in enumerate(vals):
                 self.incomplete_table.setItem(r, c, QTableWidgetItem(v))
+
+        self._refresh_identity_reports()
+
+    def refresh_if_changed(self) -> None:
+        runs = self.coordinator.db.list_monitoring_runs(limit=5)
+        sessions = self.coordinator.db.list_sessions(limit=5)
+        reports = self.coordinator.person_db.list_identity_reports(limit=5) if hasattr(self.coordinator, "person_db") else []
+        sig = (
+            tuple((r.id, r.status, r.vault_entries_count, r.vault_exits_count) for r in runs),
+            tuple((s.id, s.status, s.exit_time) for s in sessions),
+            tuple((rep["id"], rep["person_label"], rep["quality_score"], rep["identity_verification_status"]) for rep in reports),
+        )
+        if sig != self._last_reports_sig:
+            self._last_reports_sig = sig
+            self.refresh_data()
+
+    def _filtered_identity_reports(self) -> list[dict]:
+        if not hasattr(self.coordinator, "person_db"):
+            return []
+        ev_type = str(self.report_type_combo.currentData() or "")
+        rows = self.coordinator.person_db.list_identity_reports(
+            event_type=ev_type or None,
+            run_id=self._selected_run_id,
+            limit=300,
+        )
+        movement_types = {"VAULT ENTRY", "VAULT EXIT", "OUTSIDE ENTRY", "OUTSIDE EXIT"}
+        rows = [r for r in rows if r.get("event_type") in movement_types]
+        q = self.report_search_edit.text().strip().lower()
+        if not q:
+            return rows
+        return [
+            r
+            for r in rows
+            if q in str(r["person_label"]).lower()
+            or q in str(r["event_type"]).lower()
+            or q in str(r["identity_verification_status"]).lower()
+            or q in str(r["event_id"])
+            or q in str(r["track_id"])
+        ]
+
+    def _refresh_identity_reports(self) -> None:
+        rows = self._filtered_identity_reports()
+        self.identity_report_table.setRowCount(len(rows))
+        for r, rep in enumerate(rows):
+            ts_str = rep["timestamp"].strftime("%Y-%m-%d %H:%M:%S") if hasattr(rep["timestamp"], "strftime") else str(rep["timestamp"])
+            snap_name = Path(rep["snapshot_path"]).name if rep.get("snapshot_path") else "None"
+            raw_lbl = str(rep.get("person_label") or "")
+            disp_lbl = (
+                "UNKNOWN / IDENTITY PENDING"
+                if (not rep.get("permanent_person_id") or raw_lbl.upper().startswith("UNKNOWN"))
+                else raw_lbl
+            )
+            vals = [
+                str(rep["event_id"]),
+                ts_str,
+                rep["camera_name"],
+                rep["event_type"],
+                disp_lbl,
+                str(rep["track_id"]),
+                snap_name,
+                rep["segmentation_status"],
+                f"{float(rep['appearance_similarity']):.2f}",
+                rep["identity_verification_status"],
+                rep["previous_vault_status"],
+                rep["updated_vault_status"],
+            ]
+            for c, v in enumerate(vals):
+                item = QTableWidgetItem(v)
+                item.setData(Qt.UserRole, rep["id"])
+                item.setData(Qt.UserRole + 1, rep.get("snapshot_path") or "")
+                if c == 9:
+                    if "UNKNOWN" in v:
+                        item.setForeground(Qt.yellow)
+                    elif "MATCHED" in v or "MANUALLY" in v:
+                        item.setForeground(Qt.green)
+                self.identity_report_table.setItem(r, c, item)
+
+    def _view_selected_report_snapshot(self) -> None:
+        row = self.identity_report_table.currentRow()
+        if row < 0:
+            return
+        item = self.identity_report_table.item(row, 0)
+        if not item:
+            return
+        snap_path = item.data(Qt.UserRole + 1)
+        if not snap_path or not Path(str(snap_path)).is_file():
+            QMessageBox.information(self, "Snapshot", "No snapshot file saved for this event.")
+            return
+        meta = (
+            f"Event #{self.identity_report_table.item(row, 0).text()} | "
+            f"{self.identity_report_table.item(row, 4).text()} | "
+            f"{self.identity_report_table.item(row, 9).text()}"
+        )
+        SnapshotPreviewDialog(str(snap_path), meta, self).exec()
+
+    def _export_identity_csv(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Export Final Event Report CSV", "vault_identity_report.csv", "CSV Files (*.csv)")
+        if not path:
+            return
+        rows = self._filtered_identity_reports()
+        Path(path).write_bytes(records_to_csv_bytes(rows))
+        QMessageBox.information(self, "Exported", f"Exported {len(rows)} report row(s) to {path}")
+
+    def _export_identity_excel(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Export Final Event Report Excel", "vault_identity_report.xls", "Excel Spreadsheet (*.xls)")
+        if not path:
+            return
+        rows = self._filtered_identity_reports()
+        Path(path).write_bytes(records_to_excel_xml_bytes(rows, sheet_name="IdentityEventReport"))
+        QMessageBox.information(self, "Exported", f"Exported {len(rows)} report row(s) to {path}")

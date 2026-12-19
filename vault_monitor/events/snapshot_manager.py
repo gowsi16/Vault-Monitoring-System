@@ -139,7 +139,7 @@ class SnapshotCaptureManager:
             [
                 d
                 for d in self.snapshots_root.iterdir()
-                if d.is_dir() and d.name != "person_refs" and (not date_str or d.name == date_str)
+                if d.is_dir() and d.name not in ("person_refs", "identity_assets") and (not date_str or d.name == date_str)
             ],
             reverse=True,
         )
@@ -162,3 +162,44 @@ class SnapshotCaptureManager:
                         }
                     )
         return results
+
+    def save_identity_assets(
+        self,
+        event_id: int,
+        timestamp: datetime,
+        isolated_image: np.ndarray | None,
+        mask_crop: np.ndarray | None = None,
+        best_frame: np.ndarray | None = None,
+        suffix: str = "",
+        prefix: str | None = None,
+    ) -> dict[str, str | None]:
+        """Store isolated person crop, binary mask, and optional best frame outside snapshot gallery folders."""
+        date_str = timestamp.strftime("%Y-%m-%d")
+        out_dir = self.snapshots_root / "identity_assets" / date_str
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tag = f"{prefix}{suffix}" if prefix else f"evt_{event_id}{suffix}"
+
+        isolated_path: str | None = None
+        mask_path: str | None = None
+        best_path: str | None = None
+
+        if isolated_image is not None and isolated_image.size > 0:
+            iso_file = out_dir / f"{tag}_isolated.png"
+            if cv2.imwrite(str(iso_file), isolated_image):
+                isolated_path = str(iso_file)
+
+        if mask_crop is not None and mask_crop.size > 0:
+            mask_file = out_dir / f"{tag}_mask.png"
+            if cv2.imwrite(str(mask_file), mask_crop):
+                mask_path = str(mask_file)
+
+        if best_frame is not None and best_frame.size > 0:
+            best_file = out_dir / f"{tag}_best.png"
+            if cv2.imwrite(str(best_file), best_frame):
+                best_path = str(best_file)
+
+        return {
+            "isolated_image_path": isolated_path,
+            "mask_path": mask_path,
+            "best_snapshot_path": best_path,
+        }

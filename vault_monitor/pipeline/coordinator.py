@@ -66,12 +66,31 @@ class VaultSystemCoordinator:
             thresholds=self.config.alerts,
             require_manual_session=self.config.require_manual_session,
         )
+        from vault_monitor.ai.segmentation import PersonSegmentationEngine
+        from vault_monitor.database.person_db import PersonIdentityDB
+        from vault_monitor.events.person_reid import PermanentPersonReIDService
+
+        self.segmentation_engine = PersonSegmentationEngine(
+            seg_model=self.config.ai.seg_model,
+            models_dir=self.config.paths.models_dir,
+            device=self.config.ai.device,
+        )
+        self.person_db = PersonIdentityDB(db_path=self.config.paths.resolve_person_db_path())
+        self.person_reid = PermanentPersonReIDService(
+            person_db=self.person_db,
+            segmentation_engine=self.segmentation_engine,
+            snapshot_manager=self.snapshot_manager,
+            ai_config=self.config.ai,
+            snapshot_config=self.config.snapshots,
+            alert_manager=self.alert_manager,
+        )
         self.event_manager = EntryExitEventManager(
             db=self.db,
             snapshot_manager=self.snapshot_manager,
             occupancy_engine=self.occupancy_engine,
             rfid_manager=self.rfid_manager,
             alert_manager=self.alert_manager,
+            person_reid=self.person_reid,
             multi_person_window_seconds=self.config.alerts.multi_person_window_seconds,
             rfid_enabled=(self.config.rfid_mode != "disabled"),
         )
@@ -102,12 +121,14 @@ class VaultSystemCoordinator:
             thresholds=self.config.crossing,
             entry_event_type=EventType.OUTSIDE_ENTRY,
             exit_event_type=EventType.OUTSIDE_EXIT,
+            segmentation_engine=self.segmentation_engine,
         )
         self.inside_line_engine = InsideLineCrossingEngine(
             camera_id=2,
             thresholds=self.config.crossing,
             entry_event_type=EventType.VAULT_ENTRY,
             exit_event_type=EventType.VAULT_EXIT,
+            segmentation_engine=self.segmentation_engine,
         )
 
         init_recording = not self.config.require_manual_session
@@ -124,6 +145,7 @@ class VaultSystemCoordinator:
                 event_manager=self.event_manager,
                 occupancy_engine=self.occupancy_engine,
                 alert_manager=self.alert_manager,
+                person_reid=self.person_reid,
                 inference_fps=self.config.ai.inference_fps,
                 recording_enabled=init_recording,
             ),
@@ -138,6 +160,7 @@ class VaultSystemCoordinator:
                 event_manager=self.event_manager,
                 occupancy_engine=self.occupancy_engine,
                 alert_manager=self.alert_manager,
+                person_reid=self.person_reid,
                 inference_fps=self.config.ai.inference_fps,
                 recording_enabled=init_recording,
             ),
@@ -215,6 +238,7 @@ class VaultSystemCoordinator:
             self.outside_validator.reset()
             self.outside_line_engine.reset()
             self.inside_line_engine.reset()
+            self.person_reid.reset_runtime_caches()
             for cam_id in (1, 2):
                 self.tracker_engine.reset_camera(cam_id)
 

@@ -404,4 +404,84 @@ def create_router(coordinator: VaultSystemCoordinator) -> APIRouter:
             "events": coordinator.db.list_events(limit=50),
         }
 
+    # ---------- Permanent Person Re-ID & Identity Reports ----------
+
+    @router.get("/persons")
+    def list_registered_persons() -> list[dict[str, Any]]:
+        return coordinator.person_db.list_persons(include_embeddings=False)
+
+    @router.get("/persons/{person_id}")
+    def get_registered_person(person_id: int) -> dict[str, Any]:
+        person = coordinator.person_db.get_person(person_id)
+        if not person:
+            raise HTTPException(status_code=404, detail="Registered person not found")
+        embs = person.pop("osnet_embeddings", [])
+        person["embedding_samples"] = len(embs)
+        person["embedding_dim"] = len(embs[0]) if embs else 0
+        person["observations"] = coordinator.person_db.list_person_observations(person_id=person_id, limit=100)
+        person["history"] = coordinator.person_db.list_identity_reports(person_id=person_id, limit=100)
+        person["activities"] = coordinator.person_db.list_person_activities(person_id=person_id, limit=150)
+        return person
+
+    @router.get("/persons/{person_id}/activities")
+    def get_person_activities(
+        person_id: int,
+        limit: int = Query(150, ge=1, le=2000),
+    ) -> list[dict[str, Any]]:
+        return coordinator.person_db.list_person_activities(person_id=person_id, limit=limit)
+
+    @router.get("/activities")
+    def list_activities(
+        person_id: int | None = None,
+        limit: int = Query(150, ge=1, le=2000),
+    ) -> list[dict[str, Any]]:
+        return coordinator.person_db.list_person_activities(person_id=person_id, limit=limit)
+
+    @router.get("/observations")
+    def list_person_observations(
+        person_id: int | None = None,
+        camera_id: int | None = None,
+        limit: int = Query(200, ge=1, le=2000),
+    ) -> list[dict[str, Any]]:
+        return coordinator.person_db.list_person_observations(
+            person_id=person_id,
+            camera_id=camera_id,
+            include_embedding=False,
+            limit=limit,
+        )
+
+    @router.get("/compare")
+    def compare_person_observations(
+        left_obs_id: int = Query(..., ge=1),
+        right_obs_id: int = Query(..., ge=1),
+    ) -> dict[str, Any]:
+        result = coordinator.person_reid.compare_observations(left_obs_id, right_obs_id)
+        if not result:
+            raise HTTPException(status_code=404, detail="Observation not found for comparison")
+        return result
+
+    @router.get("/identity-reports")
+    def list_identity_reports(
+        person_id: int | None = None,
+        event_type: str | None = None,
+        run_id: int | None = None,
+        limit: int = Query(300, ge=1, le=2000),
+    ) -> list[dict[str, Any]]:
+        return coordinator.person_db.list_identity_reports(
+            person_id=person_id,
+            event_type=event_type,
+            run_id=run_id,
+            limit=limit,
+        )
+
+    @router.post("/identity-reports/{report_id}/resolve")
+    def resolve_identity_report(
+        report_id: int,
+        target_person_id: int = Query(..., ge=1),
+    ) -> dict[str, Any]:
+        resolved = coordinator.person_db.resolve_pending_report(report_id, target_person_id)
+        if not resolved:
+            raise HTTPException(status_code=404, detail="Identity report or target person not found")
+        return resolved
+
     return router

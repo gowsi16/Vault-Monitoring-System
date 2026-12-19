@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections import deque
+from typing import Any
 from vault_monitor.ai.identity import Encoder, Registry, similarity
 import threading
 import time
@@ -39,12 +40,14 @@ class EntryExitEventManager:
         alert_manager: AlertManager | None = None,
         multi_person_window_seconds: float = 3.0,
         rfid_enabled: bool = False,
+        person_reid: Any = None,
     ) -> None:
         self.db = db
         self.snapshot_manager = snapshot_manager
         self.occupancy_engine = occupancy_engine
         self.rfid_manager = rfid_manager
         self.alert_manager = alert_manager
+        self.person_reid = person_reid
         self.multi_person_window_seconds = multi_person_window_seconds
         self.rfid_enabled = rfid_enabled
         self._lock = threading.Lock()
@@ -99,10 +102,10 @@ class EntryExitEventManager:
         matches = registry.observe(people, frame, now, forced)
         if registry is not self.registries[camera] or run != self._active_run_id:
             return
+        visible = {p.track_id for p in people}
         if camera == 2:
             # An entry may precede the second usable appearance sample.
             # Bind only while continuously tracked and matching the entry crop.
-            visible = {p.track_id for p in people}
             for tid, (session, sample, start) in list(registry.unresolved.items()):
                 if tid not in visible or now-start > 2 or tid in forced:
                     del registry.unresolved[tid]
@@ -142,11 +145,32 @@ class EntryExitEventManager:
                     profile.session = self.db.create_session(camera, tid, ts, None, run_id=run)
                     self.db.bind_person(profile.session.id, tid, profile.label)
                     self._attach_person_reference(profile, profile.session.id, camera, ts, run)
+                    if self.person_reid is not None:
+                        p_obj = next((p for p in people if p.track_id == tid), None)
+                        if p_obj is not None:
+                            self.person_reid.register_detected_person(
+                                camera_id=camera,
+                                camera_name=name,
+                                track_id=tid,
+                                bbox=p_obj.bbox,
+                                frame_bgr=frame,
+                                timestamp=ts,
+                                confidence=p_obj.confidence,
+                                crossing_state=p_obj.crossing_state,
+                                session=profile.session,
+                                run_id=run,
+                            )
         for event in events:
             with self.event_lock:
                 if registry is self.registries[camera]:
                     event.run_id = run
                     profile = matches.get(event.track_id)
+                    if profile is None and event.event_type == EventType.VAULT_EXIT and event.track_id not in visible:
+                        profile = next(
+                            (p for p in registry.profiles.values()
+                             if p.track == event.track_id and p.session is not None and not p.exited),
+                            None,
+                        )
                     self._associate(name, event, profile)
                     if event.event_type == EventType.VAULT_ENTRY and profile is None:
                         pending = registry.pending.get(event.track_id)
@@ -202,6 +226,28 @@ class EntryExitEventManager:
         dedup_key = f"{run_prefix}c{crossing.camera_id}_t{crossing.track_id}_{crossing.event_type.value}_{ms_slug}"
 
         if crossing.event_status == EventStatus.UNCERTAIN:
+            if self.alert_manager is not None:
+                self.alert_manager.emit_alert(
+                    category=AlertCategory.UNCERTAIN_CROSSING,
+                    severity=AlertSeverity.UNCERTAIN,
+                    title="Movement Pending Verification",
+                    message=(
+                        f"{camera_name} detected incomplete or uncertain crossing "
+                        f"(Track ID {crossing.track_id}: {crossing.validation_reason})."
+                    ),
+                    camera_id=crossing.camera_id,
+                    track_id=crossing.track_id,
+                    timestamp=ts,
+                    run_id=eff_run_id,
+                )
+            if self.person_reid is not None:
+                self.person_reid.record_uncertain_crossing(
+                    camera_id=crossing.camera_id,
+                    camera_name=camera_name,
+                    track_id=crossing.track_id,
+                    timestamp=ts,
+                    reason=crossing.validation_reason,
+                )
             return None
 
         try:
@@ -317,7 +363,18 @@ class EntryExitEventManager:
             if profile and profile.session:
                 # A complete return after an unresolved exit is still an entry,
                 # but the same person cannot hold two open sessions.
-                return self.db.update_event(ev.id, session_id=profile.session.id)
+                updated_ev = self.db.update_event(ev.id, session_id=profile.session.id)
+                if self.person_reid is not None and updated_ev is not None:
+                    self.person_reid.process_confirmed_event(
+                        event=updated_ev,
+                        raw_frame=crossing.frame_snapshot,
+                        bbox=crossing.snapshot_bbox or crossing.bbox,
+                        keypoints=getattr(crossing, "keypoints", None),
+                        session=profile.session,
+                        run_id=eff_run_id,
+                        seg_result=getattr(crossing, "segmentation_result", None),
+                    )
+                return updated_ev
             if outside is not None:
                 existing = [s for s in self.db.get_active_sessions(run_id=eff_run_id)
                             if s.camera_id == crossing.camera_id and s.track_id == crossing.track_id]
@@ -357,8 +414,10 @@ class EntryExitEventManager:
             self._check_multi_person_entry(crossing.camera_id, crossing.track_id, ev.id, ts, eff_run_id)
 
         elif crossing.event_type == EventType.VAULT_EXIT:
+            disappeared_exit = "disappear_confirmed" in (crossing.validation_reason or "")
+            id_sess = profile.session.id if profile else (None if disappeared_exit else (-1 if outside is not None else None))
             session = self.occupancy_engine.register_vault_exit(
-                identity_session=profile.session.id if profile else (-1 if outside is not None else None),
+                identity_session=id_sess,
                 camera_id=crossing.camera_id,
                 track_id=crossing.track_id,
                 exit_time=ts,
@@ -389,7 +448,21 @@ class EntryExitEventManager:
         if self.rfid_enabled and self.rfid_manager is not None:
             self.rfid_manager.correlate_camera_event(ev, session_id=session_id)
 
-        return self.db.get_event(ev.id) or ev
+        final_ev = self.db.get_event(ev.id) or ev
+        if self.person_reid is not None:
+            matched_sess = None
+            if crossing.event_type in (EventType.VAULT_ENTRY, EventType.VAULT_EXIT):
+                matched_sess = locals().get("session")
+            self.person_reid.process_confirmed_event(
+                event=final_ev,
+                raw_frame=crossing.frame_snapshot,
+                bbox=crossing.snapshot_bbox or crossing.bbox,
+                keypoints=getattr(crossing, "keypoints", None),
+                session=matched_sess,
+                run_id=eff_run_id,
+                seg_result=getattr(crossing, "segmentation_result", None),
+            )
+        return final_ev
 
     def _check_multi_person_entry(
         self,

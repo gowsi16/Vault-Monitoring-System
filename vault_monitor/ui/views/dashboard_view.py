@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QIcon, QKeyEvent, QPixmap
+from PySide6.QtGui import QColor, QIcon, QKeyEvent, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -322,21 +322,31 @@ class DashboardView(QWidget):
         self.coordinator = coordinator
         self._icon_cache: dict[str, QIcon] = {}
         self._last_activity_sig: tuple | None = None
+        self._last_ee_sig: tuple | None = None
         self._last_tracks_sig: tuple | None = None
         self._fullscreen_dialog: CameraFullScreenDialog | None = None
         self._build_ui()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(8, 6, 8, 6)
+        root.setSpacing(6)
 
-        # Monitoring Session Run Control Bar (Separate Start / Stop Sessions — never merged)
+        # Compact Top Control Bar: Status + Duration + Detection Toggle on Left | Start & Stop at Right Corner
         sess_card = QFrame()
         sess_card.setObjectName("Card")
         s_row = QHBoxLayout(sess_card)
-        s_row.setContentsMargins(12, 8, 12, 8)
-        s_row.setSpacing(10)
+        s_row.setContentsMargins(10, 5, 10, 5)
+        s_row.setSpacing(8)
+
+        self.session_status_lbl = QLabel("SESSION STOPPED — Click Start Session to record")
+        self.session_status_lbl.setStyleSheet(status_pill_style("DISCONNECTED"))
+        self.session_duration_lbl = QLabel("Duration: 00:00:00")
+        self.session_duration_lbl.setStyleSheet("color: #8b949e; font-weight: 600; font-size: 12px;")
+
+        self.overlay_chk = QCheckBox("Detection Boxes (Double-click camera for Details)")
+        self.overlay_chk.setChecked(self.coordinator.config.preferences.show_ai_overlays_default)
+        self.overlay_chk.toggled.connect(self._toggle_overlays)
 
         self.btn_start_session = QPushButton("Start Session")
         self.btn_start_session.setObjectName("SuccessButton")
@@ -347,70 +357,53 @@ class DashboardView(QWidget):
         self.btn_stop_session.setEnabled(False)
         self.btn_stop_session.clicked.connect(self._on_stop_session)
 
-        self.session_status_lbl = QLabel("SESSION STOPPED — Click Start Session to record")
-        self.session_status_lbl.setStyleSheet(status_pill_style("DISCONNECTED"))
-        self.session_duration_lbl = QLabel("Duration: 00:00:00")
-        self.session_duration_lbl.setStyleSheet("color: #8b949e; font-weight: 600;")
-
-        s_row.addWidget(self.btn_start_session)
-        s_row.addWidget(self.btn_stop_session)
         s_row.addWidget(self.session_status_lbl)
         s_row.addWidget(self.session_duration_lbl)
+        s_row.addSpacing(8)
+        s_row.addWidget(self.overlay_chk)
         s_row.addStretch()
-
-        hint_lbl = QLabel("Each Start -> Stop creates an isolated session | Double-click camera for Full Screen")
-        hint_lbl.setStyleSheet("color: #8b949e; font-size: 12px;")
-        s_row.addWidget(hint_lbl)
+        s_row.addWidget(self.btn_start_session)
+        s_row.addWidget(self.btn_stop_session)
         root.addWidget(sess_card)
 
-        # Top 5 Summary Cards (Live Inside, Live Outside, Confirmed Entries, Confirmed Exits, Pending)
+        # Compact 5 Summary Cards
         kpi_row = QHBoxLayout()
-        kpi_row.setSpacing(10)
-        self.card_inside = StatCard("Live Inside Count (Vault Room)", "0", "Open visits: 0 | Unresolved: 0", "#3fb950")
-        self.card_arrivals = StatCard("Live Outside Count", "0", "Outside Room live", "#58a6ff")
-        self.card_entries = StatCard("Confirmed Entries", "0", "Complete doorway entries", "#3fb950")
-        self.card_exits = StatCard("Confirmed Exits", "0", "Complete doorway exits", "#f0883e")
-        self.card_pending = StatCard("Pending Crossings", "0", "In doorway: 0 in / 0 out", "#d29922")
+        kpi_row.setSpacing(6)
+        self.card_inside = StatCard("Live Inside", "0", "Open: 0 | Unresolved: 0", "#3fb950", compact=True)
+        self.card_arrivals = StatCard("Live Outside", "0", "Outside Room live", "#58a6ff", compact=True)
+        self.card_entries = StatCard("Confirmed Entries", "0", "Doorway entries", "#3fb950", compact=True)
+        self.card_exits = StatCard("Confirmed Exits", "0", "Doorway exits", "#f0883e", compact=True)
+        self.card_pending = StatCard("Pending Crossings", "0", "Doorway: 0 in / 0 out", "#d29922", compact=True)
         for c in (self.card_inside, self.card_arrivals, self.card_entries, self.card_exits, self.card_pending):
             kpi_row.addWidget(c)
         root.addLayout(kpi_row)
-        self.person_cards = QListWidget()
+        self.person_cards = QListWidget(self)
         self.person_cards.setFlow(QListWidget.Flow.LeftToRight)
         self.person_cards.setIconSize(QSize(56, 76))
         self.person_cards.setSpacing(6)
         self.person_cards.setFixedHeight(92)
         self.person_cards.itemDoubleClicked.connect(self._open_event_snapshot)
         self.person_cards.hide()
-        root.addWidget(self.person_cards)
 
-        # Overlay Toggle Bar (Preview shows bounding box + 'person' only; double-click shows all ROI/line details)
-        bar = QHBoxLayout()
-        self.overlay_chk = QCheckBox("Show Detection Boxes (Double-click camera for Doorway ROI, Lines & Region details)")
-        self.overlay_chk.setChecked(self.coordinator.config.preferences.show_ai_overlays_default)
-        self.overlay_chk.toggled.connect(self._toggle_overlays)
-        bar.addWidget(self.overlay_chk)
-        bar.addStretch()
-        root.addLayout(bar)
-
-        # Vertical Splitter: Clean Side-by-Side Cameras | Unified Live Activity
+        # Vertical Splitter: Compact Side-by-Side Cameras | Entry/Exit Snaps + Live Activity
         splitter = QSplitter(Qt.Vertical)
 
         cams_container = QWidget()
         cams_row = QHBoxLayout(cams_container)
         cams_row.setContentsMargins(0, 0, 0, 0)
-        cams_row.setSpacing(12)
+        cams_row.setSpacing(8)
 
-        # LEFT PANEL: OUTSIDE ROOM CAMERA (Clean feed, no entry/exit strip underneath)
+        # LEFT PANEL: OUTSIDE ROOM CAMERA
         left_panel = QFrame()
         left_panel.setObjectName("Card")
         l_lay = QVBoxLayout(left_panel)
-        l_lay.setContentsMargins(10, 8, 10, 8)
-        l_lay.setSpacing(6)
+        l_lay.setContentsMargins(8, 6, 8, 6)
+        l_lay.setSpacing(4)
         l_hdr = QHBoxLayout()
         l_title = QLabel("OUTSIDE ROOM CAMERA")
-        l_title.setStyleSheet("font-weight: 700; font-size: 14px; color: #58a6ff;")
+        l_title.setStyleSheet("font-weight: 700; font-size: 13px; color: #58a6ff;")
         self.cam1_count_lbl = QLabel("Outside Count: 0")
-        self.cam1_count_lbl.setStyleSheet("font-weight: 600; color: #e6edf3;")
+        self.cam1_count_lbl.setStyleSheet("font-weight: 600; font-size: 12px; color: #e6edf3;")
         self.cam1_fps_lbl = QLabel("0.0 FPS")
         self.cam1_fps_lbl.setStyleSheet("color: #8b949e; font-size: 11px;")
         self.cam1_status_lbl = QLabel("UNCONFIGURED")
@@ -430,17 +423,17 @@ class DashboardView(QWidget):
         l_lay.addWidget(self.cam1_canvas, 1)
         cams_row.addWidget(left_panel, 1)
 
-        # RIGHT PANEL: INSIDE VAULT CAMERA (Clean feed, no entry/exit strip underneath)
+        # RIGHT PANEL: INSIDE VAULT CAMERA
         right_panel = QFrame()
         right_panel.setObjectName("Card")
         r_lay = QVBoxLayout(right_panel)
-        r_lay.setContentsMargins(10, 8, 10, 8)
-        r_lay.setSpacing(6)
+        r_lay.setContentsMargins(8, 6, 8, 6)
+        r_lay.setSpacing(4)
         r_hdr = QHBoxLayout()
         r_title = QLabel("INSIDE VAULT CAMERA")
-        r_title.setStyleSheet("font-weight: 700; font-size: 14px; color: #3fb950;")
+        r_title.setStyleSheet("font-weight: 700; font-size: 13px; color: #3fb950;")
         self.cam2_count_lbl = QLabel("Inside Count: 0")
-        self.cam2_count_lbl.setStyleSheet("font-weight: 600; color: #e6edf3;")
+        self.cam2_count_lbl.setStyleSheet("font-weight: 600; font-size: 12px; color: #e6edf3;")
         self.cam2_fps_lbl = QLabel("0.0 FPS")
         self.cam2_fps_lbl.setStyleSheet("color: #8b949e; font-size: 11px;")
         self.cam2_status_lbl = QLabel("UNCONFIGURED")
@@ -465,16 +458,39 @@ class DashboardView(QWidget):
         bottom_container = QWidget()
         bottom_row = QHBoxLayout(bottom_container)
         bottom_row.setContentsMargins(0, 0, 0, 0)
-        bottom_row.setSpacing(10)
+        bottom_row.setSpacing(8)
 
-        # BOTTOM LEFT: UNIFIED LIVE ACTIVITY (Arrivals, Entries, Exits & Alerts stored cleanly in one place)
+        # BOTTOM LEFT: PERSON ENTRY & EXIT WITH SNAPSHOTS
+        entry_exit_card = QFrame()
+        entry_exit_card.setObjectName("Card")
+        ee_lay = QVBoxLayout(entry_exit_card)
+        ee_lay.setContentsMargins(10, 6, 10, 6)
+        ee_lay.setSpacing(4)
+        ee_hdr = QHBoxLayout()
+        ee_title = QLabel("Person Entry & Exit (With Snap)")
+        ee_title.setStyleSheet("font-weight: 700; font-size: 12px;")
+        self.entry_exit_count_lbl = QLabel("Entries: 0 | Exits: 0")
+        self.entry_exit_count_lbl.setStyleSheet("color: #8b949e; font-size: 11px; font-weight: 600;")
+        ee_hdr.addWidget(ee_title)
+        ee_hdr.addStretch()
+        ee_hdr.addWidget(self.entry_exit_count_lbl)
+        ee_lay.addLayout(ee_hdr)
+
+        self.entry_exit_snaps_list = QListWidget()
+        self.entry_exit_snaps_list.setIconSize(QSize(64, 42))
+        self.entry_exit_snaps_list.setToolTip("Double-click any Entry / Exit snapshot to enlarge")
+        self.entry_exit_snaps_list.itemDoubleClicked.connect(self._open_event_snapshot)
+        ee_lay.addWidget(self.entry_exit_snaps_list, 1)
+
+        # BOTTOM RIGHT: COMPACT LIVE ACTIVITY & MOVEMENT
         activity_card = QFrame()
         activity_card.setObjectName("Card")
         act_lay = QVBoxLayout(activity_card)
-        act_lay.setContentsMargins(12, 8, 12, 8)
+        act_lay.setContentsMargins(10, 6, 10, 6)
+        act_lay.setSpacing(4)
         act_hdr = QHBoxLayout()
-        act_title = QLabel("Live Activity — Entry / Exit Events, Snapshots & Alerts (Double-Click to View)")
-        act_title.setStyleSheet("font-weight: 700; font-size: 13px;")
+        act_title = QLabel("Live Activity & Movement")
+        act_title.setStyleSheet("font-weight: 700; font-size: 12px;")
         self.activity_filter = QComboBox()
         self.activity_filter.addItem("All Live Activity", "ALL")
         self.activity_filter.addItem("Camera 1 — Outside Room", "CAM1")
@@ -487,31 +503,29 @@ class DashboardView(QWidget):
         act_hdr.addWidget(self.activity_filter)
         act_lay.addLayout(act_hdr)
 
+        self.live_movement_list = QListWidget()
+        self.live_movement_list.setMaximumHeight(64)
+        self.live_movement_list.setToolTip("Real-time person movement stage (Approaching, Entering, Exiting, Confirmed, Pending)")
+        act_lay.addWidget(self.live_movement_list)
+
         self.activity_events_list = QListWidget()
-        self.activity_events_list.setIconSize(QSize(72, 46))
+        self.activity_events_list.setIconSize(QSize(56, 38))
         self.activity_events_list.itemDoubleClicked.connect(self._open_event_snapshot)
         act_lay.addWidget(self.activity_events_list, 1)
 
-        # BOTTOM RIGHT: LIVE TRACKING STATES & ACTIVE VAULT STAYS
-        tracking_card = QFrame()
-        tracking_card.setObjectName("Card")
-        trk_lay = QVBoxLayout(tracking_card)
-        trk_lay.setContentsMargins(12, 8, 12, 8)
-        trk_title = QLabel("Live Tracking States & Active Vault Stays")
-        trk_title.setStyleSheet("font-weight: 700; font-size: 13px;")
-        trk_lay.addWidget(trk_title)
-
-        self.tracking_table = QTableWidget(0, 5)
+        # Hidden container preserving tracking_table API while keeping Dashboard visually clean
+        tracking_card = QFrame(self)
+        tracking_card.hide()
+        self.tracking_table = QTableWidget(0, 5, tracking_card)
         self.tracking_table.setHorizontalHeaderLabels(["Cam", "Track ID", "Movement State", "Entry Time", "Time Inside"])
         self.tracking_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.tracking_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        trk_lay.addWidget(self.tracking_table, 1)
 
-        bottom_row.addWidget(activity_card, 3)
-        bottom_row.addWidget(tracking_card, 2)
+        bottom_row.addWidget(entry_exit_card, 1)
+        bottom_row.addWidget(activity_card, 1)
 
         splitter.addWidget(bottom_container)
-        splitter.setSizes([520, 210])
+        splitter.setSizes([540, 170])
         root.addWidget(splitter, 1)
 
     def _on_filter_changed(self) -> None:
@@ -521,12 +535,14 @@ class DashboardView(QWidget):
     def _on_start_session(self) -> None:
         self.coordinator.start_monitoring_session()
         self._last_activity_sig = None
+        self._last_ee_sig = None
         self.refresh_data()
         self.refresh_fullscreen_data()
 
     def _on_stop_session(self) -> None:
         self.coordinator.stop_monitoring_session()
         self._last_activity_sig = None
+        self._last_ee_sig = None
         self.refresh_data()
         self.refresh_fullscreen_data()
 
@@ -586,9 +602,15 @@ class DashboardView(QWidget):
                 seen_cam2_tids.add(tid)
             sec = int(t.get("inside_seconds") or 0)
             dur_str = f"{sec // 3600:02d}:{(sec % 3600) // 60:02d}:{sec % 60:02d}" if t.get("session_id") or sec > 0 else "—"
+            reid_info = (
+                self.coordinator.person_reid.get_person_for_track(cam_id, tid)
+                if hasattr(self.coordinator, "person_reid")
+                else None
+            )
+            id_txt = f"ID {tid} ({reid_info['person_label']}: {float(reid_info['similarity']):.2f})" if reid_info else f"ID {tid}"
             rows.append((
                 f"Cam {cam_id}",
-                f"ID {tid}",
+                id_txt,
                 str(t.get("state", "—")),
                 str(t.get("entry_time", "—")),
                 dur_str,
@@ -701,12 +723,32 @@ class DashboardView(QWidget):
         inside = occ["people_currently_inside"]
         cards_data: list[tuple[int, str, str | None]] = []
         for s in occ["active_sessions"]:
-            card_txt = (s.notes or f"Track {s.track_id}").replace(" | ", "\n", 1) + " | " + s.status
-            ref_path = (
-                self.coordinator.event_manager.get_person_reference_path(s.id)
-                or s.entry_snapshot_path
-                or s.outside_snapshot_path
+            reid_person = (
+                self.coordinator.person_reid.get_person_label_for_session(s.id)
+                if hasattr(self.coordinator, "person_reid")
+                else None
             )
+            if reid_person:
+                feat_sum = str((reid_person.get("appearance_features") or {}).get("summary") or "")
+                sim_val = reid_person.get("last_similarity")
+                sim_str = f" | Sim {sim_val:.2f}" if isinstance(sim_val, (int, float)) else ""
+                p_lbl = str(reid_person.get("person_label") or s.person_label or f"Track {s.track_id}")
+                card_txt = f"{p_lbl} (Track {s.track_id})\n{feat_sum}{sim_str} | {s.status}"
+                ref_path = (
+                    reid_person.get("isolated_image_path")
+                    or reid_person.get("best_snapshot_path")
+                    or reid_person.get("original_snapshot_path")
+                    or self.coordinator.event_manager.get_person_reference_path(s.id)
+                    or s.entry_snapshot_path
+                    or s.outside_snapshot_path
+                )
+            else:
+                card_txt = (s.notes or f"Track {s.track_id}").replace(" | ", "\n", 1) + " | " + s.status
+                ref_path = (
+                    self.coordinator.event_manager.get_person_reference_path(s.id)
+                    or s.entry_snapshot_path
+                    or s.outside_snapshot_path
+                )
             cards_data.append((s.id, card_txt, ref_path))
         cards_sig = tuple(cards_data)
         if cards_sig != getattr(self, "_cards", None):
@@ -721,7 +763,7 @@ class DashboardView(QWidget):
                     item.setData(Qt.UserRole, ref_path)
                     item.setToolTip("Double-click to enlarge reference photo")
                 self.person_cards.addItem(item)
-            self.person_cards.setVisible(bool(cards_data))
+            self.person_cards.hide()
         last_en = occ.get("last_entry_timestamp")
         last_ex = occ.get("last_exit_timestamp")
         en_sub = f"Last: {last_en.strftime('%H:%M:%S') if hasattr(last_en, 'strftime') else last_en}" if last_en else "Complete doorway entries"
@@ -744,6 +786,8 @@ class DashboardView(QWidget):
         self._refresh_tracking_table(occ)
 
         filt = str(self.activity_filter.currentData() or "ALL")
+        self._refresh_live_movement(filt)
+
         if require_manual and disp_run_id is None:
             events = []
             alerts = []
@@ -751,11 +795,19 @@ class DashboardView(QWidget):
             events = self.coordinator.db.list_events(run_id=disp_run_id, limit=30) if filt != "ALERTS" else []
             alerts = self.coordinator.alert_manager.list_alerts(run_id=disp_run_id, limit=20) if filt != "EVENTS" else []
 
+        reports_by_event: dict[int, dict[str, object]] = {}
+        if hasattr(self.coordinator, "person_db"):
+            for rep in self.coordinator.person_db.list_identity_reports(run_id=disp_run_id, limit=60):
+                reports_by_event[int(rep["event_id"])] = rep
+
+        self._refresh_entry_exit_snaps(disp_run_id, require_manual, reports_by_event)
+
         sig = (
             filt,
             disp_run_id,
             tuple((ev.id, ev.snapshot_path, ev.validation_notes) for ev in events),
             tuple((a.id, a.severity.value) for a in alerts),
+            tuple((eid, rep.get("person_label"), rep.get("quality_score")) for eid, rep in sorted(reports_by_event.items())),
         )
         if sig == self._last_activity_sig:
             return
@@ -801,18 +853,28 @@ class DashboardView(QWidget):
                 ev = obj
                 nice = label_map.get(ev.event_type.value, ev.event_type.value)
                 sess_txt = f" | Session #{ev.session_id}" if ev.session_id else ""
+                rep = reports_by_event.get(ev.id)
+                reid_txt = ""
+                if rep:
+                    reid_txt = (
+                        f" | {rep.get('person_label')} "
+                        f"[{rep.get('identity_verification_status')} | Sim {float(rep.get('appearance_similarity') or 0.0):.2f}]"
+                    )
                 txt = (
                     f"{ev.timestamp.strftime('%H:%M:%S')} — {nice} | {ev.camera_name} "
-                    f"(Track {ev.track_id}{sess_txt})"
+                    f"(Track {ev.track_id}{sess_txt}){reid_txt}"
                 )
-                if " | " in ev.validation_notes:
+                if rep and rep.get("quality_warning"):
+                    txt += f"\nQuality Warning: {rep['quality_warning']}"
+                elif " | " in ev.validation_notes:
                     txt += "\n" + ev.validation_notes.split(" | ", 1)[1]
+                thumb_path = (rep.get("snapshot_path") if rep else None) or ev.snapshot_path
                 item = QListWidgetItem(txt)
-                icon = _get_cached_icon(self._icon_cache, ev.snapshot_path)
+                icon = _get_cached_icon(self._icon_cache, thumb_path)
                 if icon is not None:
                     item.setIcon(icon)
-                if ev.snapshot_path:
-                    item.setData(Qt.UserRole, ev.snapshot_path)
+                if thumb_path:
+                    item.setData(Qt.UserRole, thumb_path)
                 if "EXIT" in ev.event_type.value:
                     item.setForeground(Qt.cyan)
                 else:
@@ -827,3 +889,139 @@ class DashboardView(QWidget):
                 elif al.severity.value == "WARNING":
                     item.setForeground(Qt.yellow)
                 self.activity_events_list.addItem(item)
+
+    @staticmethod
+    def _movement_color(activity_status: str) -> QColor:
+        if activity_status in ("APPROACHING_VAULT", "APPROACHING_EXIT"):
+            return QColor("#58a6ff")
+        if activity_status in ("NEAR_ENTRANCE", "NEAR_EXIT"):
+            return QColor("#d29922")
+        if activity_status in ("ENTERING_VAULT", "EXITING_VAULT"):
+            return QColor("#f0883e")
+        if activity_status in ("ENTERED_VAULT", "INSIDE_VAULT"):
+            return QColor("#3fb950")
+        if activity_status in ("EXITED_VAULT", "OUTSIDE_VAULT"):
+            return QColor("#79c0ff")
+        if activity_status == "PENDING_VERIFICATION":
+            return QColor("#e3b341")
+        return QColor("#c9d1d9")
+
+    def _refresh_live_movement(self, filt: str) -> None:
+        from vault_monitor.events.person_reid import format_activity_message
+
+        rows: list[tuple[int, int, str, str, str]] = []
+        workers = getattr(self.coordinator, "workers", {}) or {}
+        for cid in (1, 2):
+            if filt == "CAM1" and cid != 1:
+                continue
+            if filt == "CAM2" and cid != 2:
+                continue
+            worker = workers.get(cid)
+            if worker is None:
+                continue
+            view = worker.get_latest_view()
+            if view is None:
+                continue
+            for p in view.tracked_persons:
+                act = p.activity_status or "PERSON_DETECTED"
+                loc = p.location_status or "OUTSIDE"
+                msg = p.activity_message
+                if not msg:
+                    reid_info = (
+                        self.coordinator.person_reid.get_person_for_track(cid, p.track_id)
+                        if hasattr(self.coordinator, "person_reid")
+                        else None
+                    )
+                    lbl = reid_info["person_label"] if reid_info else "UNKNOWN / IDENTITY PENDING"
+                    msg = format_activity_message(lbl, act, cid)
+                rows.append((cid, p.track_id, act, loc, msg))
+
+        sig = tuple(rows)
+        if sig == getattr(self, "_last_live_move_sig", None):
+            return
+        self._last_live_move_sig = sig
+        self.live_movement_list.clear()
+        if not rows:
+            empty = QListWidgetItem("Live Movement: No people currently tracked in camera view.")
+            empty.setForeground(QColor("#8b949e"))
+            self.live_movement_list.addItem(empty)
+            return
+        for cid, tid, act, loc, msg in rows:
+            item = QListWidgetItem(f"[Cam {cid} | Track {tid}] {msg}  [{act} | {loc}]")
+            item.setForeground(self._movement_color(act))
+            self.live_movement_list.addItem(item)
+
+    def _refresh_entry_exit_snaps(
+        self,
+        disp_run_id: int | None,
+        require_manual: bool,
+        reports_by_event: dict[int, dict[str, object]],
+    ) -> None:
+        ee_types = {"VAULT ENTRY", "VAULT_ENTRY", "VAULT EXIT", "VAULT_EXIT", "OUTSIDE ENTRY", "OUTSIDE EXIT", "OUTSIDE_EXIT"}
+        if require_manual and disp_run_id is None:
+            ee_events = []
+        else:
+            all_evs = self.coordinator.db.list_events(run_id=disp_run_id, limit=60)
+            ee_events = [ev for ev in all_evs if ev.event_type.value in ee_types]
+
+        sessions_by_id: dict[int, object] = {}
+        if not (require_manual and disp_run_id is None):
+            for s in self.coordinator.db.list_sessions(run_id=disp_run_id, limit=100):
+                sessions_by_id[s.id] = s
+
+        ee_sig = (
+            disp_run_id,
+            tuple((ev.id, ev.snapshot_path, ev.session_id) for ev in ee_events),
+            tuple((ev.id, (reports_by_event.get(ev.id) or {}).get("person_label")) for ev in ee_events),
+        )
+        if ee_sig == self._last_ee_sig:
+            return
+        self._last_ee_sig = ee_sig
+
+        entries_cnt = sum(1 for ev in ee_events if "ENTRY" in ev.event_type.value)
+        exits_cnt = sum(1 for ev in ee_events if "EXIT" in ev.event_type.value)
+        self.entry_exit_count_lbl.setText(f"Entries: {entries_cnt} | Exits: {exits_cnt}")
+
+        self.entry_exit_snaps_list.clear()
+        if require_manual and disp_run_id is None:
+            placeholder = QListWidgetItem("Start a session to capture person Entry & Exit snapshots.")
+            placeholder.setForeground(Qt.gray)
+            self.entry_exit_snaps_list.addItem(placeholder)
+            return
+        if not ee_events:
+            placeholder = QListWidgetItem("No confirmed Entry or Exit person snapshots yet.")
+            placeholder.setForeground(Qt.gray)
+            self.entry_exit_snaps_list.addItem(placeholder)
+            return
+
+        for ev in ee_events[:25]:
+            rep = reports_by_event.get(ev.id)
+            raw_lbl = str(rep.get("person_label") or "") if rep else ""
+            if rep and raw_lbl and not raw_lbl.upper().startswith("UNKNOWN"):
+                p_lbl = raw_lbl
+            elif rep:
+                p_lbl = "UNKNOWN / IDENTITY PENDING"
+            else:
+                p_lbl = f"Track {ev.track_id}"
+            thumb_path = (
+                (rep.get("snapshot_path") if rep else None)
+                or (rep.get("isolated_image_path") if rep else None)
+                or ev.snapshot_path
+            )
+            sess_obj = sessions_by_id.get(ev.session_id) if ev.session_id else None
+            stay_txt = ""
+            if "EXIT" in ev.event_type.value and sess_obj is not None:
+                stay_txt = f" | Stay {float(getattr(sess_obj, 'duration_seconds', 0.0)):.1f}s"
+            kind_txt = "EXIT" if "EXIT" in ev.event_type.value else "ENTRY"
+            txt = (
+                f"{ev.timestamp.strftime('%H:%M:%S')} — {p_lbl} [{ev.event_type.value}]"
+                f"{stay_txt}\n{ev.camera_name} | Track {ev.track_id}"
+            )
+            item = QListWidgetItem(txt)
+            icon = _get_cached_icon(self._icon_cache, thumb_path, size=(64, 42))
+            if icon is not None:
+                item.setIcon(icon)
+            if thumb_path:
+                item.setData(Qt.UserRole, thumb_path)
+            item.setForeground(Qt.cyan if kind_txt == "EXIT" else Qt.green)
+            self.entry_exit_snaps_list.addItem(item)

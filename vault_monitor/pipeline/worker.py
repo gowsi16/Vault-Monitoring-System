@@ -17,6 +17,7 @@ from vault_monitor.camera.manager import CameraManager
 from vault_monitor.events.alert_manager import AlertManager
 from vault_monitor.events.event_manager import EntryExitEventManager
 from vault_monitor.events.occupancy_engine import OccupancyMonitoringEngine
+from vault_monitor.events.person_reid import PermanentPersonReIDService
 from vault_monitor.models.schemas import (
     AlertCategory,
     AlertSeverity,
@@ -63,6 +64,7 @@ class CameraProcessingWorker:
         event_manager: EntryExitEventManager | None = None,
         occupancy_engine: OccupancyMonitoringEngine | None = None,
         alert_manager: AlertManager | None = None,
+        person_reid: PermanentPersonReIDService | None = None,
         inference_fps: float = 10.0,
         on_frame_processed: Callable[[CameraProcessedView], None] | None = None,
         recording_enabled: bool = True,
@@ -79,6 +81,7 @@ class CameraProcessingWorker:
         self.event_manager = event_manager
         self.occupancy_engine = occupancy_engine
         self.alert_manager = alert_manager
+        self.person_reid = person_reid
         self.inference_fps = max(1.0, float(inference_fps))
         self._on_frame_processed = on_frame_processed
 
@@ -229,6 +232,17 @@ class CameraProcessingWorker:
                 tracked,
                 now_mono=now_m,
                 has_polygon=(len(roi_cfg.polygon_points) >= 3),
+            )
+
+        if self.person_reid is not None:
+            self.person_reid.observe_frame(
+                self.camera_id,
+                tracked,
+                frame,
+                now_dt,
+                camera_name=camera_name,
+                allow_detection_capture=True,
+                run_id=eff_run_id,
             )
 
         if self.event_manager is not None:

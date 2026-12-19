@@ -11,14 +11,21 @@ from datetime import datetime
 import cv2
 import numpy as np
 
+from vault_monitor.ai.segmentation import (
+    SegmenterProtocol,
+    verify_full_body_mask_crossed,
+    verify_full_body_mask_in_polygon,
+)
 from vault_monitor.config import CrossingThresholds
 from vault_monitor.models.schemas import (
+    ActivityStatus,
     Camera2LinesSchema,
     CrossingDirection,
     CrossingResult,
     CrossingState,
     EventStatus,
     EventType,
+    LocationStatus,
     PolygonROISchema,
     ROIConfigSchema,
     TrackedPerson,
@@ -42,6 +49,8 @@ class _OutsideTrackState:
     state: CrossingState = CrossingState.IDLE
     last_trigger_mono: float = -1e9
     last_seen_mono: float = field(default_factory=time.monotonic)
+    frames_seen: int = 0
+    last_poly_dist: float | None = None
 
 
 class OutsidePolygonArrivalValidator:
@@ -105,9 +114,16 @@ class OutsidePolygonArrivalValidator:
                 st = _OutsideTrackState(track_id=person.track_id)
                 self._tracks[person.track_id] = st
             st.last_seen_mono = now_m
+            st.frames_seen += 1
 
             if not has_poly:
                 person.crossing_state = CrossingState.IDLE
+                person.location_status = LocationStatus.OUTSIDE.value
+                person.activity_status = (
+                    ActivityStatus.PERSON_DETECTED.value
+                    if st.frames_seen <= 2
+                    else ActivityStatus.OUTSIDE_VAULT.value
+                )
                 continue
 
             overlap_ratio = bbox_polygon_overlap_ratio(person.bbox, poly_pts)
@@ -186,6 +202,17 @@ class OutsidePolygonArrivalValidator:
 
             person.crossing_state = st.state
             person.crossing_direction = CrossingDirection.TOWARDS_VAULT
+            dist_out = max(0.0, signed_distance_to_polygon(person.foot_point, poly_pts))
+            person.location_status = LocationStatus.OUTSIDE.value
+            if st.state in (CrossingState.EVENT_REGISTERED, CrossingState.ENTERING_POLYGON, CrossingState.INSIDE_ZONE) or dist_out <= 32.0:
+                person.activity_status = ActivityStatus.NEAR_ENTRANCE.value
+            elif st.last_poly_dist is not None and dist_out < st.last_poly_dist - 1.5 and dist_out <= 140.0:
+                person.activity_status = ActivityStatus.APPROACHING_VAULT.value
+            elif st.frames_seen <= 2:
+                person.activity_status = ActivityStatus.PERSON_DETECTED.value
+            else:
+                person.activity_status = ActivityStatus.OUTSIDE_VAULT.value
+            st.last_poly_dist = dist_out
 
         return tracked_persons, events
 
@@ -195,6 +222,7 @@ class _DoorwayTrackState:
     witnessed_passage: bool = False
     passage_time: datetime | None = None
     passage_frame: np.ndarray | None = field(default=None, repr=False)
+    passage_bbox: tuple[float, float, float, float] | None = None
 
     def snapshot(self, current):
         chosen = self.passage_frame
@@ -220,6 +248,17 @@ class _DoorwayTrackState:
     had_doorway_origin_only: bool = False  # True if track spawned mid-doorway after occlusion
     prev_outer_abs_dist: float | None = None
     prev_inner_abs_dist: float | None = None
+    dest_frames_seen: int = 0
+    dest_last_dt: datetime | None = None
+    dest_last_bbox: tuple[float, float, float, float] | None = None
+    dest_last_conf: float = 0.0
+    dest_last_kps: list[tuple[float, float, float]] | None = None
+    dest_last_frame: np.ndarray | None = field(default=None, repr=False)
+    mask_pending: bool = False
+    last_uncertain_mono: float = -1e9
+    frames_seen: int = 0
+    just_entered: bool = False
+    prev_door_dist: float | None = None
 
 
 def _segments_intersect(
@@ -254,6 +293,22 @@ def _segment_intersection_point(
     t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / denom
     t = min(1.0, max(0.0, t))
     return (x1 + t * (x2 - x1), y1 + t * (y2 - y1))
+
+
+def _segment_cross_point_extended(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    a: tuple[float, float],
+    b: tuple[float, float],
+    ext: float = 0.08,
+) -> tuple[float, float] | None:
+    """Intersect stride p1->p2 with segment a->b extended slightly by ext at each end."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    ax, ay = a[0] - ext * dx, a[1] - ext * dy
+    bx, by = b[0] + ext * dx, b[1] + ext * dy
+    if not _segments_intersect(p1, p2, (ax, ay), (bx, by)):
+        return None
+    return _segment_intersection_point(p1, p2, (ax, ay), (bx, by))
 
 
 def _poly_centroid(pts: list[tuple[float, float]]) -> tuple[float, float]:
@@ -344,11 +399,13 @@ class InsideLineCrossingEngine:
         thresholds: CrossingThresholds | None = None,
         entry_event_type: EventType = EventType.VAULT_ENTRY,
         exit_event_type: EventType = EventType.VAULT_EXIT,
+        segmentation_engine: SegmenterProtocol | None = None,
     ) -> None:
         self.camera_id = camera_id
         self.thresholds = thresholds or CrossingThresholds()
         self.entry_event_type = entry_event_type
         self.exit_event_type = exit_event_type
+        self.segmentation_engine = segmentation_engine
         self._tracks: dict[int, _DoorwayTrackState] = {}
 
     def update_settings(self, thresholds: CrossingThresholds) -> None:
@@ -359,6 +416,90 @@ class InsideLineCrossingEngine:
 
     def get_track_states(self) -> dict[int, CrossingState]:
         return {tid: st.state for tid, st in self._tracks.items()}
+
+    def _make_uncertain_event(
+        self,
+        track_id: int,
+        direction: CrossingDirection,
+        reason: str,
+        st: _DoorwayTrackState,
+        now_dt: datetime,
+        bbox: tuple[float, float, float, float],
+        confidence: float,
+        keypoints: list[tuple[float, float, float]] | None,
+        raw_frame: np.ndarray | None,
+    ) -> CrossingResult:
+        return CrossingResult(
+            camera_id=self.camera_id,
+            track_id=track_id,
+            event_type=EventType.UNCERTAIN_CROSSING,
+            event_status=EventStatus.UNCERTAIN,
+            direction=direction,
+            confidence=confidence,
+            full_body_validated=False,
+            validation_reason=reason,
+            state=st.state,
+            timestamp=now_dt,
+            bbox=bbox,
+            keypoints=keypoints,
+            snapshot_time=st.passage_time or now_dt,
+            frame_snapshot=raw_frame.copy() if raw_frame is not None else None,
+            snapshot_bbox=st.passage_bbox or bbox,
+        )
+
+    def _populate_workflow_status(
+        self,
+        person: TrackedPerson,
+        st: _DoorwayTrackState,
+        dist_outer: float,
+        dist_inner: float,
+        deadband: float,
+        events: list[CrossingResult],
+    ) -> None:
+        st.frames_seen += 1
+        near_roi_dist = max(deadband * 2.5, 32.0)
+        just_confirmed_entry = any(e.track_id == person.track_id and e.event_type == self.entry_event_type for e in events)
+        just_confirmed_exit = any(e.track_id == person.track_id and e.event_type == self.exit_event_type for e in events)
+
+        if st.mask_pending or st.had_doorway_origin_only:
+            person.location_status = LocationStatus.UNKNOWN.value
+            person.activity_status = ActivityStatus.PENDING_VERIFICATION.value
+        elif just_confirmed_entry or st.just_entered:
+            st.just_entered = False
+            person.location_status = LocationStatus.INSIDE.value
+            person.activity_status = ActivityStatus.ENTERED_VAULT.value
+        elif just_confirmed_exit or st.state == CrossingState.EXIT_CONFIRMED:
+            person.location_status = LocationStatus.OUTSIDE.value
+            person.activity_status = ActivityStatus.EXITED_VAULT.value
+        elif st.state == CrossingState.ENTERING_DOORWAY:
+            person.location_status = LocationStatus.OUTSIDE.value
+            person.activity_status = ActivityStatus.ENTERING_VAULT.value
+        elif st.state == CrossingState.EXITING_DOORWAY:
+            person.location_status = LocationStatus.INSIDE.value
+            person.activity_status = ActivityStatus.EXITING_VAULT.value
+        elif st.state == CrossingState.APPROACHING_ENTRY:
+            person.location_status = LocationStatus.OUTSIDE.value
+            person.activity_status = (
+                ActivityStatus.NEAR_ENTRANCE.value if dist_outer <= near_roi_dist else ActivityStatus.APPROACHING_VAULT.value
+            )
+        elif st.state == CrossingState.APPROACHING_EXIT:
+            person.location_status = LocationStatus.INSIDE.value
+            person.activity_status = (
+                ActivityStatus.NEAR_EXIT.value if dist_inner <= near_roi_dist else ActivityStatus.APPROACHING_EXIT.value
+            )
+        elif st.state == CrossingState.INSIDE:
+            person.location_status = LocationStatus.INSIDE.value
+            person.activity_status = (
+                ActivityStatus.NEAR_EXIT.value if dist_inner <= near_roi_dist else ActivityStatus.INSIDE_VAULT.value
+            )
+        else:
+            person.location_status = LocationStatus.OUTSIDE.value
+            if dist_outer <= near_roi_dist:
+                person.activity_status = ActivityStatus.NEAR_ENTRANCE.value
+            elif st.frames_seen <= 2 and self.camera_id == 1:
+                person.activity_status = ActivityStatus.PERSON_DETECTED.value
+            else:
+                person.activity_status = ActivityStatus.OUTSIDE_VAULT.value
 
     def _check_line_cross(
         self,
@@ -444,20 +585,117 @@ class InsideLineCrossingEngine:
         now_dt = now_dt or datetime.utcnow()
         now_m = now_mono if now_mono is not None else time.monotonic()
 
-        # Occlusion grace: keep track states through brief obstructions; prune truly gone tracks
+        # Occlusion grace: keep track states through brief obstructions; prune truly gone tracks.
+        # If a track completed BOTH boundary crossings into destination (>= 1 destination frame)
+        # and then exited camera FOV cleanly without returning, finalize it instead of losing the event/snapshot.
         grace = max(3.0, float(self.thresholds.occlusion_grace_seconds))
-        stale = [tid for tid, st in self._tracks.items() if (now_m - st.last_seen_mono) > grace]
-        for tid in stale:
+        disappear_confirm = min(1.8, max(0.8, grace * 0.35))
+        cooldown = max(0.5, float(self.thresholds.duplicate_prevention_seconds))
+        visible = {p.track_id for p in tracked_persons}
+        disappeared_events: list[CrossingResult] = []
+        to_remove: list[int] = []
+        for tid, st in list(self._tracks.items()):
+            if tid in visible:
+                continue
+            absent_for = now_m - st.last_seen_mono
+            if absent_for > grace:
+                to_remove.append(tid)
+                continue
+            if (
+                absent_for >= disappear_confirm
+                and not st.had_doorway_origin_only
+                and st.witnessed_passage
+                and st.dest_frames_seen >= 1
+            ):
+                if st.mask_pending:
+                    if (now_m - st.last_uncertain_mono) >= cooldown:
+                        st.last_uncertain_mono = now_m
+                        dir_uncertain = (
+                            CrossingDirection.ENTRY
+                            if st.state == CrossingState.ENTERING_DOORWAY
+                            else CrossingDirection.EXIT
+                        )
+                        disappeared_events.append(
+                            self._make_uncertain_event(
+                                tid,
+                                dir_uncertain,
+                                "partial_mask_crossing_disappeared_pending",
+                                st,
+                                st.dest_last_dt or now_dt,
+                                st.dest_last_bbox or (0.0, 0.0, 0.0, 0.0),
+                                st.dest_last_conf or 0.85,
+                                st.dest_last_kps,
+                                st.dest_last_frame if st.dest_last_frame is not None else raw_frame,
+                            )
+                        )
+                    to_remove.append(tid)
+                elif (
+                    st.state == CrossingState.EXITING_DOORWAY
+                    and st.crossed_inner_to_door
+                    and st.crossed_outer_to_outside
+                    and (now_m - st.last_exit_trigger_mono) >= cooldown
+                ):
+                    st.last_exit_trigger_mono = now_m
+                    st.last_entry_trigger_mono = -1e9
+                    disappeared_events.append(
+                        CrossingResult(
+                            camera_id=self.camera_id,
+                            track_id=tid,
+                            event_type=self.exit_event_type,
+                            event_status=EventStatus.CONFIRMED,
+                            direction=CrossingDirection.EXIT,
+                            confidence=st.dest_last_conf or 0.85,
+                            full_body_validated=True,
+                            validation_reason="doorway_inner_to_outer_disappear_confirmed",
+                            state=CrossingState.EXIT_CONFIRMED,
+                            timestamp=st.dest_last_dt or now_dt,
+                            bbox=st.dest_last_bbox or (0.0, 0.0, 0.0, 0.0),
+                            keypoints=st.dest_last_kps,
+                            snapshot_time=st.passage_time or st.dest_last_dt,
+                            frame_snapshot=st.snapshot(
+                                st.dest_last_frame if st.dest_last_frame is not None else raw_frame
+                            ),
+                            snapshot_bbox=st.passage_bbox if st.passage_bbox is not None else st.dest_last_bbox,
+                        )
+                    )
+                    to_remove.append(tid)
+                elif (
+                    st.state == CrossingState.ENTERING_DOORWAY
+                    and st.crossed_outer_to_door
+                    and st.crossed_inner_to_inside
+                    and (now_m - st.last_entry_trigger_mono) >= cooldown
+                ):
+                    st.last_entry_trigger_mono = now_m
+                    st.last_exit_trigger_mono = -1e9
+                    disappeared_events.append(
+                        CrossingResult(
+                            camera_id=self.camera_id,
+                            track_id=tid,
+                            event_type=self.entry_event_type,
+                            event_status=EventStatus.CONFIRMED,
+                            direction=CrossingDirection.ENTRY,
+                            confidence=st.dest_last_conf or 0.85,
+                            full_body_validated=True,
+                            validation_reason="doorway_outer_to_inner_disappear_confirmed",
+                            state=CrossingState.INSIDE,
+                            timestamp=st.dest_last_dt or now_dt,
+                            bbox=st.dest_last_bbox or (0.0, 0.0, 0.0, 0.0),
+                            keypoints=st.dest_last_kps,
+                            snapshot_time=st.passage_time or st.dest_last_dt,
+                            frame_snapshot=st.snapshot(
+                                st.dest_last_frame if st.dest_last_frame is not None else raw_frame
+                            ),
+                            snapshot_bbox=st.passage_bbox if st.passage_bbox is not None else st.dest_last_bbox,
+                        )
+                    )
+                    to_remove.append(tid)
+
+        for tid in to_remove:
             expired = self._tracks.pop(tid)
-            if expired.pending_since_mono is not None:
+            if expired.pending_since_mono is not None and not any(e.track_id == tid for e in disappeared_events):
                 logging.getLogger(__name__).info(
                     "Camera %s track %s lost in %s at %s after %s destination frames",
-                    self.camera_id, tid, expired.state.value, expired.last_foot, expired.confirm_frames)
-
-        visible = {p.track_id for p in tracked_persons}
-        for tid, state in self._tracks.items():
-            if tid not in visible:
-                state.confirm_frames = 0
+                    self.camera_id, tid, expired.state.value, expired.last_foot, expired.dest_frames_seen)
 
         raw_doorway = roi_cfg.polygon_points if roi_cfg is not None else (roi.points if roi is not None else [])
         doorway_pts = [(p.x * frame_width, p.y * frame_height) for p in raw_doorway] if len(raw_doorway) >= 3 else []
@@ -507,18 +745,35 @@ class InsideLineCrossingEngine:
                 if not preserve_existing_state:
                     if inside_pts and point_in_polygon(foot, inside_pts):
                         person.crossing_state = CrossingState.INSIDE
+                        person.location_status = LocationStatus.INSIDE.value
+                        person.activity_status = ActivityStatus.INSIDE_VAULT.value
                     else:
                         person.crossing_state = CrossingState.OUTSIDE
+                        person.location_status = LocationStatus.OUTSIDE.value
+                        person.activity_status = (
+                            ActivityStatus.PERSON_DETECTED.value
+                            if self.camera_id == 1
+                            else ActivityStatus.OUTSIDE_VAULT.value
+                        )
+                elif person.crossing_state == CrossingState.INSIDE:
+                    person.location_status = LocationStatus.INSIDE.value
+                    person.activity_status = ActivityStatus.INSIDE_VAULT.value
+                else:
+                    person.location_status = LocationStatus.OUTSIDE.value
+                    person.activity_status = (
+                        ActivityStatus.PERSON_DETECTED.value
+                        if self.camera_id == 1
+                        else ActivityStatus.OUTSIDE_VAULT.value
+                    )
             return tracked_persons, []
 
         confirm_req = max(2, int(self.thresholds.doorway_confirm_frames))
         cancel_req = max(1, int(self.thresholds.doorway_cancel_frames))
         pending_timeout = max(2.0, float(self.thresholds.doorway_pending_timeout_sec))
-        cooldown = max(0.5, float(self.thresholds.duplicate_prevention_seconds))
 
         # Region-based doorway mode when Doorway + Inside + Outside regions are configured without Outer/Inner lines
         if not has_both_lines:
-            return self._process_region_doorway(
+            reg_people, reg_events = self._process_region_doorway(
                 tracked_persons=tracked_persons,
                 doorway_pts=doorway_pts,
                 inside_pts=inside_pts,
@@ -532,6 +787,7 @@ class InsideLineCrossingEngine:
                 cooldown=cooldown,
                 preserve_existing_state=preserve_existing_state,
             )
+            return reg_people, disappeared_events + reg_events
 
         assert outer_ln is not None and inner_ln is not None
         d_center = _poly_centroid(doorway_pts)
@@ -553,7 +809,7 @@ class InsideLineCrossingEngine:
         contour = np.asarray(doorway_pts, dtype=np.float32)
         approach_dist = max(20.0, float(self.thresholds.approach_margin_px))
 
-        events: list[CrossingResult] = []
+        events: list[CrossingResult] = list(disappeared_events)
         for person in tracked_persons:
             x1, y1, x2, y2 = person.bbox
             # Bottom-center footpoint strictly required for zone & line-crossing calculations
@@ -620,6 +876,7 @@ class InsideLineCrossingEngine:
                 self._tracks[person.track_id] = st
                 if not preserve_existing_state:
                     person.crossing_state = st.state
+                self._populate_workflow_status(person, st, abs(d_outer), abs(d_inner), deadband, events)
                 continue
 
             if st.pending_since_mono is None:
@@ -652,6 +909,7 @@ class InsideLineCrossingEngine:
                     st.last_foot = foot
                     if not preserve_existing_state:
                         person.crossing_state = st.state
+                    self._populate_workflow_status(person, st, abs(d_outer), abs(d_inner), deadband, events)
                     continue
 
             # Once EXIT_CONFIRMED settles outside on following frame, re-arm to OUTSIDE for repeated traversals
@@ -661,6 +919,28 @@ class InsideLineCrossingEngine:
             if st.pending_since_mono is not None and now_m - st.pending_since_mono > pending_timeout:
                 logging.getLogger(__name__).info("Camera %s track %s timed out in %s at %s",
                                                  self.camera_id, person.track_id, st.state.value, foot)
+                if st.mask_pending and (now_m - st.last_uncertain_mono) >= cooldown:
+                    st.last_uncertain_mono = now_m
+                    dir_u = (
+                        CrossingDirection.ENTRY
+                        if st.state == CrossingState.ENTERING_DOORWAY
+                        else CrossingDirection.EXIT
+                    )
+                    events.append(
+                        self._make_uncertain_event(
+                            person.track_id,
+                            dir_u,
+                            "partial_mask_crossing_timeout_pending",
+                            st,
+                            now_dt,
+                            person.bbox,
+                            person.confidence,
+                            person.keypoints,
+                            raw_frame,
+                        )
+                    )
+                    person.location_status = LocationStatus.UNKNOWN.value
+                    person.activity_status = ActivityStatus.PENDING_VERIFICATION.value
                 del self._tracks[person.track_id]
                 continue
             # Clip the observed stride to the strip between the lines. A
@@ -679,18 +959,16 @@ class InsideLineCrossingEngine:
                     for fraction in (.5, .25, .75):
                         t = lo + fraction * (hi-lo)
                         sample = tuple(a + t*(b-a) for a,b in zip(prev_foot,foot))
-                        if cv2.pointPolygonTest(contour, sample, True) >= -min(deadband, 8):
+                        if cv2.pointPolygonTest(contour, sample, True) >= -margin_px:
                             in_mid_doorway = True
                             break
             if outer_cross and inner_cross:
-                # A single stride must intersect both finite segments in order.
-                if not (prev_foot and outer_cross == inner_cross
-                        and _segments_intersect(prev_foot, foot, oa, ob)
-                        and _segments_intersect(prev_foot, foot, ia, ib)):
+                # A single stride must intersect both segments (matching the 8% endpoint tolerance) in order.
+                a = _segment_cross_point_extended(prev_foot, foot, oa, ob, ext=0.08) if prev_foot else None
+                b = _segment_cross_point_extended(prev_foot, foot, ia, ib, ext=0.08) if prev_foot else None
+                if not (prev_foot and outer_cross == inner_cross and a is not None and b is not None):
                     in_mid_doorway = False
                 else:
-                    a = _segment_intersection_point(prev_foot, foot, oa, ob)
-                    b = _segment_intersection_point(prev_foot, foot, ia, ib)
                     ordered = sum((b[i]-a[i])*(foot[i]-prev_foot[i]) for i in (0,1))
                     in_mid_doorway &= ordered * outer_cross > 0
             if st.state in (CrossingState.ENTERING_DOORWAY, CrossingState.EXITING_DOORWAY):
@@ -712,30 +990,53 @@ class InsideLineCrossingEngine:
                     st.confirm_frames = 0
                     st.abort_frames = 0
                     st.pending_since_mono = now_m
+                    st.dest_frames_seen = 0
+                    st.dest_last_frame = None
                     st.passage_time = now_dt if raw_frame is not None else None
+                    st.passage_bbox = person.bbox if raw_frame is not None else None
                     st.passage_frame = raw_frame.copy() if raw_frame is not None else None
 
                 if st.state == CrossingState.ENTERING_DOORWAY:
                     if (not fresh_outer_entry) and outer_cross == -1:
                         # Returned back out across Outer Line -> cancel pending entry!
+                        st.mask_pending = False
                         st.crossed_outer_to_door = False
                         st.crossed_inner_to_inside = False
                         st.confirm_frames = 0
                         st.abort_frames = 0
                         st.pending_since_mono = None
+                        st.dest_frames_seen = 0
+                        st.dest_last_frame = None
                         st.state = CrossingState.OUTSIDE
                     elif (not st.crossed_inner_to_inside) and inner_cross == 1 and st.witnessed_passage and st.crossed_outer_to_door:
                         # Crossed 2nd boundary line (Inner Line) toward Inside (handles same-frame narrow threshold too)
                         st.crossed_inner_to_inside = True
                         st.confirm_frames = 1 if (in_inside) else 0
                         st.abort_frames = 0
+                        if in_inside:
+                            st.dest_frames_seen = max(st.dest_frames_seen, 1)
+                            st.dest_last_dt = now_dt
+                            st.dest_last_bbox = person.bbox
+                            st.dest_last_conf = person.confidence
+                            st.dest_last_kps = person.keypoints
+                            if raw_frame is not None:
+                                st.dest_last_frame = raw_frame.copy()
                     elif (not fresh_outer_entry) and st.crossed_inner_to_inside:
-                        if (not in_inside) and (inner_cross == -1 or in_mid_doorway or (near_inner_gate and d_inner < -deadband)):
-                            # Stepped back out of inside region into doorway before confirming -> cancel 2nd crossing
+                        if (not in_inside) and (inner_cross == -1 or d_inner < -deadband):
+                            # Stepped back out of inside region past deadband into doorway -> cancel 2nd crossing
                             st.crossed_inner_to_inside = False
                             st.confirm_frames = 0
+                            st.dest_frames_seen = 0
+                            st.dest_last_frame = None
                         elif in_inside:
                             st.confirm_frames += 1
+                            st.dest_frames_seen += 1
+                            st.dest_last_dt = now_dt
+                            st.dest_last_bbox = person.bbox
+                            st.dest_last_conf = person.confidence
+                            st.dest_last_kps = person.keypoints
+                            if raw_frame is not None:
+                                st.dest_last_frame = raw_frame.copy()
                         else:
                             st.confirm_frames = 0
                     elif not fresh_outer_entry:
@@ -746,43 +1047,80 @@ class InsideLineCrossingEngine:
                             st.abort_frames = 0
                         timed_out = st.pending_since_mono is not None and (now_m - st.pending_since_mono) > pending_timeout
                         if st.abort_frames >= cancel_req or timed_out:
+                            if timed_out and st.mask_pending and (now_m - st.last_uncertain_mono) >= cooldown:
+                                st.last_uncertain_mono = now_m
+                                events.append(
+                                    self._make_uncertain_event(
+                                        person.track_id,
+                                        CrossingDirection.ENTRY,
+                                        "partial_mask_entry_timeout_pending",
+                                        st,
+                                        now_dt,
+                                        person.bbox,
+                                        person.confidence,
+                                        person.keypoints,
+                                        raw_frame,
+                                    )
+                                )
+                            st.mask_pending = False
                             st.crossed_outer_to_door = False
                             st.crossed_inner_to_inside = False
                             st.confirm_frames = 0
                             st.abort_frames = 0
                             st.pending_since_mono = None
+                            st.dest_frames_seen = 0
+                            st.dest_last_frame = None
                             st.state = CrossingState.OUTSIDE
 
-                    # Confirm complete ENTRY sequence after consecutive frames inside
+                    # Confirm complete ENTRY sequence after consecutive frames inside + segmentation mask check
                     if st.crossed_outer_to_door and st.crossed_inner_to_inside and st.confirm_frames >= confirm_req:
-                        st.crossed_outer_to_door = False
-                        st.crossed_inner_to_inside = False
-                        st.confirm_frames = 0
-                        st.abort_frames = 0
-                        st.pending_since_mono = None
-                        st.state = CrossingState.INSIDE
-                        if (now_m - st.last_entry_trigger_mono) >= cooldown:
-                            st.last_entry_trigger_mono = now_m
-                            st.last_exit_trigger_mono = -1e9
-                            person.crossing_direction = CrossingDirection.ENTRY
-                            events.append(
-                                CrossingResult(
-                                    camera_id=self.camera_id,
-                                    track_id=person.track_id,
-                                    event_type=self.entry_event_type,
-                                    event_status=EventStatus.CONFIRMED,
-                                    direction=CrossingDirection.ENTRY,
-                                    confidence=person.confidence,
-                                    full_body_validated=True,
-                                    validation_reason="doorway_outer_to_inner_confirmed",
-                                    state=CrossingState.INSIDE,
-                                    timestamp=now_dt,
-                                    bbox=person.bbox,
-                                    keypoints=person.keypoints,
-                                    snapshot_time=st.passage_time,
-                                    frame_snapshot=st.snapshot(raw_frame),
-                                )
+                        seg_res = None
+                        mask_verified = True
+                        if self.segmentation_engine is not None and raw_frame is not None and float(raw_frame.std()) >= 1.5:
+                            seg_res = self.segmentation_engine.segment_person(raw_frame, person.bbox)
+                            mask_verified, _frac, _mreason = verify_full_body_mask_crossed(
+                                seg_res, ia, ib, (inx, iny), expect_positive=True
                             )
+                        if not mask_verified:
+                            # Partial / incomplete mask crossing: wait for complete body crossing or mark pending
+                            st.mask_pending = True
+                        else:
+                            st.mask_pending = False
+                            st.crossed_outer_to_door = False
+                            st.crossed_inner_to_inside = False
+                            st.confirm_frames = 0
+                            st.abort_frames = 0
+                            st.pending_since_mono = None
+                            st.dest_frames_seen = 0
+                            st.dest_last_frame = None
+                            st.state = CrossingState.INSIDE
+                            st.just_entered = True
+                            if (now_m - st.last_entry_trigger_mono) >= cooldown:
+                                st.last_entry_trigger_mono = now_m
+                                st.last_exit_trigger_mono = -1e9
+                                person.crossing_direction = CrossingDirection.ENTRY
+                                p_bbox = st.passage_bbox
+                                st.passage_bbox = None
+                                events.append(
+                                    CrossingResult(
+                                        camera_id=self.camera_id,
+                                        track_id=person.track_id,
+                                        event_type=self.entry_event_type,
+                                        event_status=EventStatus.CONFIRMED,
+                                        direction=CrossingDirection.ENTRY,
+                                        confidence=person.confidence,
+                                        full_body_validated=True,
+                                        validation_reason="doorway_outer_to_inner_confirmed",
+                                        state=CrossingState.INSIDE,
+                                        timestamp=now_dt,
+                                        bbox=person.bbox,
+                                        keypoints=person.keypoints,
+                                        snapshot_time=st.passage_time,
+                                        frame_snapshot=st.snapshot(raw_frame),
+                                        snapshot_bbox=p_bbox or person.bbox,
+                                        segmentation_result=seg_res,
+                                    )
+                                )
                 else:
                     # OUTSIDE or APPROACHING_ENTRY without having entered doorway yet
                     moving_toward = (
@@ -805,30 +1143,53 @@ class InsideLineCrossingEngine:
                     st.confirm_frames = 0
                     st.abort_frames = 0
                     st.pending_since_mono = now_m
+                    st.dest_frames_seen = 0
+                    st.dest_last_frame = None
                     st.passage_time = now_dt if raw_frame is not None else None
+                    st.passage_bbox = person.bbox if raw_frame is not None else None
                     st.passage_frame = raw_frame.copy() if raw_frame is not None else None
 
                 if st.state == CrossingState.EXITING_DOORWAY:
                     if (not fresh_inner_exit) and inner_cross == 1:
                         # Stepped into doorway from Inside, then returned Inside -> cancel pending exit!
+                        st.mask_pending = False
                         st.crossed_inner_to_door = False
                         st.crossed_outer_to_outside = False
                         st.confirm_frames = 0
                         st.abort_frames = 0
                         st.pending_since_mono = None
+                        st.dest_frames_seen = 0
+                        st.dest_last_frame = None
                         st.state = CrossingState.INSIDE
                     elif (not st.crossed_outer_to_outside) and outer_cross == -1 and st.witnessed_passage and st.crossed_inner_to_door:
                         # Crossed 2nd boundary line (Outer Line) toward Outside (handles same-frame narrow threshold too)
                         st.crossed_outer_to_outside = True
                         st.confirm_frames = 1 if (in_outside) else 0
                         st.abort_frames = 0
+                        if in_outside:
+                            st.dest_frames_seen = max(st.dest_frames_seen, 1)
+                            st.dest_last_dt = now_dt
+                            st.dest_last_bbox = person.bbox
+                            st.dest_last_conf = person.confidence
+                            st.dest_last_kps = person.keypoints
+                            if raw_frame is not None:
+                                st.dest_last_frame = raw_frame.copy()
                     elif (not fresh_inner_exit) and st.crossed_outer_to_outside:
-                        if (not in_outside) and (outer_cross == 1 or in_mid_doorway or (near_outer_gate and d_outer > deadband)):
-                            # Stepped back out of outside region into doorway before confirming -> cancel
+                        if (not in_outside) and (outer_cross == 1 or d_outer > deadband):
+                            # Stepped back out of outside region past deadband into doorway -> cancel
                             st.crossed_outer_to_outside = False
                             st.confirm_frames = 0
+                            st.dest_frames_seen = 0
+                            st.dest_last_frame = None
                         elif in_outside:
                             st.confirm_frames += 1
+                            st.dest_frames_seen += 1
+                            st.dest_last_dt = now_dt
+                            st.dest_last_bbox = person.bbox
+                            st.dest_last_conf = person.confidence
+                            st.dest_last_kps = person.keypoints
+                            if raw_frame is not None:
+                                st.dest_last_frame = raw_frame.copy()
                         else:
                             st.confirm_frames = 0
                     elif not fresh_inner_exit:
@@ -838,43 +1199,78 @@ class InsideLineCrossingEngine:
                             st.abort_frames = 0
                         timed_out = st.pending_since_mono is not None and (now_m - st.pending_since_mono) > pending_timeout
                         if st.abort_frames >= cancel_req or timed_out:
+                            if timed_out and st.mask_pending and (now_m - st.last_uncertain_mono) >= cooldown:
+                                st.last_uncertain_mono = now_m
+                                events.append(
+                                    self._make_uncertain_event(
+                                        person.track_id,
+                                        CrossingDirection.EXIT,
+                                        "partial_mask_exit_timeout_pending",
+                                        st,
+                                        now_dt,
+                                        person.bbox,
+                                        person.confidence,
+                                        person.keypoints,
+                                        raw_frame,
+                                    )
+                                )
+                            st.mask_pending = False
                             st.crossed_inner_to_door = False
                             st.crossed_outer_to_outside = False
                             st.confirm_frames = 0
                             st.abort_frames = 0
                             st.pending_since_mono = None
+                            st.dest_frames_seen = 0
+                            st.dest_last_frame = None
                             st.state = CrossingState.INSIDE
 
-                    # Confirm complete EXIT sequence after consecutive frames outside
+                    # Confirm complete EXIT sequence after consecutive frames outside + segmentation mask check
                     if st.crossed_inner_to_door and st.crossed_outer_to_outside and st.confirm_frames >= confirm_req:
-                        st.crossed_inner_to_door = False
-                        st.crossed_outer_to_outside = False
-                        st.confirm_frames = 0
-                        st.abort_frames = 0
-                        st.pending_since_mono = None
-                        st.state = CrossingState.EXIT_CONFIRMED
-                        if (now_m - st.last_exit_trigger_mono) >= cooldown:
-                            st.last_exit_trigger_mono = now_m
-                            st.last_entry_trigger_mono = -1e9
-                            person.crossing_direction = CrossingDirection.EXIT
-                            events.append(
-                                CrossingResult(
-                                    camera_id=self.camera_id,
-                                    track_id=person.track_id,
-                                    event_type=self.exit_event_type,
-                                    event_status=EventStatus.CONFIRMED,
-                                    direction=CrossingDirection.EXIT,
-                                    confidence=person.confidence,
-                                    full_body_validated=True,
-                                    validation_reason="doorway_inner_to_outer_confirmed",
-                                    state=CrossingState.EXIT_CONFIRMED,
-                                    timestamp=now_dt,
-                                    bbox=person.bbox,
-                                    keypoints=person.keypoints,
-                                    snapshot_time=st.passage_time,
-                                    frame_snapshot=st.snapshot(raw_frame),
-                                )
+                        seg_res = None
+                        mask_verified = True
+                        if self.segmentation_engine is not None and raw_frame is not None and float(raw_frame.std()) >= 1.5:
+                            seg_res = self.segmentation_engine.segment_person(raw_frame, person.bbox)
+                            mask_verified, _frac, _mreason = verify_full_body_mask_crossed(
+                                seg_res, oa, ob, (onx, ony), expect_positive=False
                             )
+                        if not mask_verified:
+                            st.mask_pending = True
+                        else:
+                            st.mask_pending = False
+                            st.crossed_inner_to_door = False
+                            st.crossed_outer_to_outside = False
+                            st.confirm_frames = 0
+                            st.abort_frames = 0
+                            st.pending_since_mono = None
+                            st.dest_frames_seen = 0
+                            st.dest_last_frame = None
+                            st.state = CrossingState.EXIT_CONFIRMED
+                            if (now_m - st.last_exit_trigger_mono) >= cooldown:
+                                st.last_exit_trigger_mono = now_m
+                                st.last_entry_trigger_mono = -1e9
+                                person.crossing_direction = CrossingDirection.EXIT
+                                p_bbox = st.passage_bbox
+                                st.passage_bbox = None
+                                events.append(
+                                    CrossingResult(
+                                        camera_id=self.camera_id,
+                                        track_id=person.track_id,
+                                        event_type=self.exit_event_type,
+                                        event_status=EventStatus.CONFIRMED,
+                                        direction=CrossingDirection.EXIT,
+                                        confidence=person.confidence,
+                                        full_body_validated=True,
+                                        validation_reason="doorway_inner_to_outer_confirmed",
+                                        state=CrossingState.EXIT_CONFIRMED,
+                                        timestamp=now_dt,
+                                        bbox=person.bbox,
+                                        keypoints=person.keypoints,
+                                        snapshot_time=st.passage_time,
+                                        frame_snapshot=st.snapshot(raw_frame),
+                                        snapshot_bbox=p_bbox or person.bbox,
+                                        segmentation_result=seg_res,
+                                    )
+                                )
                 else:
                     # INSIDE or APPROACHING_EXIT without having crossed Inner Line into doorway
                     moving_toward = (
@@ -898,6 +1294,8 @@ class InsideLineCrossingEngine:
             if not preserve_existing_state or events:
                 person.crossing_state = st.state
 
+            self._populate_workflow_status(person, st, abs(d_outer), abs(d_inner), deadband, events)
+
         return tracked_persons, events
 
     def _process_region_doorway(
@@ -920,6 +1318,8 @@ class InsideLineCrossingEngine:
         inside_center = _poly_centroid(inside_pts)
         outside_inside_door = point_in_polygon(outside_center, doorway_pts)
         inside_inside_door = point_in_polygon(inside_center, doorway_pts)
+        deadband = max(2.0, float(self.thresholds.line_deadband_px))
+        approach_dist = max(20.0, float(self.thresholds.approach_margin_px))
         events: list[CrossingResult] = []
 
         for person in tracked_persons:
@@ -935,6 +1335,7 @@ class InsideLineCrossingEngine:
             in_door_poly = point_in_polygon(foot, doorway_pts)
             in_in_poly = point_in_polygon(foot, inside_pts)
             in_out_poly = point_in_polygon(foot, outside_pts)
+            d_door = max(0.0, signed_distance_to_polygon(foot, doorway_pts))
 
             in_inside = in_in_poly and (not in_door_poly or inside_inside_door)
             in_outside = in_out_poly and (not in_door_poly or outside_inside_door) and not in_inside
@@ -947,10 +1348,19 @@ class InsideLineCrossingEngine:
                     last_foot=foot,
                     last_seen_mono=now_m,
                     had_doorway_origin_only=not (in_inside or in_outside),
+                    prev_door_dist=d_door,
                 )
                 self._tracks[person.track_id] = st
                 if not preserve_existing_state:
                     person.crossing_state = st.state
+                self._populate_workflow_status(
+                    person,
+                    st,
+                    d_door if not in_inside else 1e6,
+                    d_door if in_inside else 1e6,
+                    deadband,
+                    events,
+                )
                 continue
 
             if st.pending_since_mono is None:
@@ -964,31 +1374,61 @@ class InsideLineCrossingEngine:
                     st.had_doorway_origin_only = False
                     st.state = CrossingState.OUTSIDE
                 st.last_foot = foot
+                st.prev_door_dist = d_door
                 if not preserve_existing_state:
                     person.crossing_state = st.state
+                self._populate_workflow_status(
+                    person,
+                    st,
+                    d_door if not in_inside else 1e6,
+                    d_door if in_inside else 1e6,
+                    deadband,
+                    events,
+                )
                 continue
 
             if st.state == CrossingState.EXIT_CONFIRMED:
                 st.state = CrossingState.OUTSIDE
 
-            if st.state == CrossingState.OUTSIDE:
+            moving_toward_door = st.prev_door_dist is not None and d_door < st.prev_door_dist - 1.5
+
+            if st.state in (CrossingState.OUTSIDE, CrossingState.APPROACHING_ENTRY):
                 if in_doorway:
+                    st.witnessed_passage = True
                     st.state = CrossingState.ENTERING_DOORWAY
                     st.crossed_outer_to_door = True
                     st.crossed_inner_to_inside = False
                     st.confirm_frames = 0
                     st.abort_frames = 0
+                    st.mask_pending = False
                     st.pending_since_mono = now_m
+                    st.dest_frames_seen = 0
+                    st.dest_last_frame = None
                     st.passage_time = now_dt if raw_frame is not None else None
+                    st.passage_bbox = person.bbox if raw_frame is not None else None
                     st.passage_frame = raw_frame.copy() if raw_frame is not None else None
+                elif moving_toward_door and d_door <= approach_dist:
+                    st.state = CrossingState.APPROACHING_ENTRY
+                elif d_door > approach_dist:
+                    st.state = CrossingState.OUTSIDE
             elif st.state == CrossingState.ENTERING_DOORWAY:
                 if in_inside:
                     st.crossed_inner_to_inside = True
                     st.confirm_frames += 1
                     st.abort_frames = 0
+                    st.dest_frames_seen += 1
+                    st.dest_last_dt = now_dt
+                    st.dest_last_bbox = person.bbox
+                    st.dest_last_conf = person.confidence
+                    st.dest_last_kps = person.keypoints
+                    if raw_frame is not None:
+                        st.dest_last_frame = raw_frame.copy()
                 elif in_outside:
+                    st.mask_pending = False
                     st.crossed_inner_to_inside = False
                     st.confirm_frames = 0
+                    st.dest_frames_seen = 0
+                    st.dest_last_frame = None
                     st.abort_frames += 1
                 else:
                     st.abort_frames = 0
@@ -997,59 +1437,112 @@ class InsideLineCrossingEngine:
 
                 timed_out = st.pending_since_mono is not None and (now_m - st.pending_since_mono) > pending_timeout
                 if st.abort_frames >= cancel_req or timed_out:
-                    st.crossed_outer_to_door = False
-                    st.crossed_inner_to_inside = False
-                    st.confirm_frames = 0
-                    st.abort_frames = 0
-                    st.pending_since_mono = None
-                    st.state = CrossingState.OUTSIDE
-                elif st.crossed_outer_to_door and st.crossed_inner_to_inside and st.confirm_frames >= confirm_req:
-                    st.crossed_outer_to_door = False
-                    st.crossed_inner_to_inside = False
-                    st.confirm_frames = 0
-                    st.abort_frames = 0
-                    st.pending_since_mono = None
-                    st.state = CrossingState.INSIDE
-                    if (now_m - st.last_entry_trigger_mono) >= cooldown:
-                        st.last_entry_trigger_mono = now_m
-                        st.last_exit_trigger_mono = -1e9
-                        person.crossing_direction = CrossingDirection.ENTRY
+                    if timed_out and st.mask_pending and (now_m - st.last_uncertain_mono) >= cooldown:
+                        st.last_uncertain_mono = now_m
                         events.append(
-                            CrossingResult(
-                                camera_id=self.camera_id,
-                                track_id=person.track_id,
-                                event_type=self.entry_event_type,
-                                event_status=EventStatus.CONFIRMED,
-                                direction=CrossingDirection.ENTRY,
-                                confidence=person.confidence,
-                                full_body_validated=True,
-                                validation_reason="doorway_outside_to_inside_region_confirmed",
-                                state=CrossingState.INSIDE,
-                                timestamp=now_dt,
-                                bbox=person.bbox,
-                                keypoints=person.keypoints,
-                                snapshot_time=st.passage_time,
-                                frame_snapshot=st.snapshot(raw_frame),
+                            self._make_uncertain_event(
+                                person.track_id,
+                                CrossingDirection.ENTRY,
+                                "partial_mask_entry_timeout_pending",
+                                st,
+                                now_dt,
+                                person.bbox,
+                                person.confidence,
+                                person.keypoints,
+                                raw_frame,
                             )
                         )
-            elif st.state == CrossingState.INSIDE:
+                    st.mask_pending = False
+                    st.crossed_outer_to_door = False
+                    st.crossed_inner_to_inside = False
+                    st.confirm_frames = 0
+                    st.abort_frames = 0
+                    st.pending_since_mono = None
+                    st.dest_frames_seen = 0
+                    st.dest_last_frame = None
+                    st.state = CrossingState.OUTSIDE
+                elif st.crossed_outer_to_door and st.crossed_inner_to_inside and st.confirm_frames >= confirm_req:
+                    seg_res = None
+                    mask_verified = True
+                    if self.segmentation_engine is not None and raw_frame is not None and float(raw_frame.std()) >= 1.5:
+                        seg_res = self.segmentation_engine.segment_person(raw_frame, person.bbox)
+                        mask_verified, _frac, _mreason = verify_full_body_mask_in_polygon(seg_res, inside_pts)
+                    if not mask_verified:
+                        st.mask_pending = True
+                    else:
+                        st.mask_pending = False
+                        st.crossed_outer_to_door = False
+                        st.crossed_inner_to_inside = False
+                        st.confirm_frames = 0
+                        st.abort_frames = 0
+                        st.pending_since_mono = None
+                        st.dest_frames_seen = 0
+                        st.dest_last_frame = None
+                        st.state = CrossingState.INSIDE
+                        st.just_entered = True
+                        if (now_m - st.last_entry_trigger_mono) >= cooldown:
+                            st.last_entry_trigger_mono = now_m
+                            st.last_exit_trigger_mono = -1e9
+                            person.crossing_direction = CrossingDirection.ENTRY
+                            p_bbox = st.passage_bbox
+                            st.passage_bbox = None
+                            events.append(
+                                CrossingResult(
+                                    camera_id=self.camera_id,
+                                    track_id=person.track_id,
+                                    event_type=self.entry_event_type,
+                                    event_status=EventStatus.CONFIRMED,
+                                    direction=CrossingDirection.ENTRY,
+                                    confidence=person.confidence,
+                                    full_body_validated=True,
+                                    validation_reason="doorway_outside_to_inside_region_confirmed",
+                                    state=CrossingState.INSIDE,
+                                    timestamp=now_dt,
+                                    bbox=person.bbox,
+                                    keypoints=person.keypoints,
+                                    snapshot_time=st.passage_time,
+                                    frame_snapshot=st.snapshot(raw_frame),
+                                    snapshot_bbox=p_bbox or person.bbox,
+                                    segmentation_result=seg_res,
+                                )
+                            )
+            elif st.state in (CrossingState.INSIDE, CrossingState.APPROACHING_EXIT):
                 if in_doorway:
+                    st.witnessed_passage = True
                     st.state = CrossingState.EXITING_DOORWAY
                     st.crossed_inner_to_door = True
                     st.crossed_outer_to_outside = False
                     st.confirm_frames = 0
                     st.abort_frames = 0
+                    st.mask_pending = False
                     st.pending_since_mono = now_m
+                    st.dest_frames_seen = 0
+                    st.dest_last_frame = None
                     st.passage_time = now_dt if raw_frame is not None else None
+                    st.passage_bbox = person.bbox if raw_frame is not None else None
                     st.passage_frame = raw_frame.copy() if raw_frame is not None else None
+                elif moving_toward_door and d_door <= approach_dist:
+                    st.state = CrossingState.APPROACHING_EXIT
+                elif d_door > approach_dist:
+                    st.state = CrossingState.INSIDE
             elif st.state == CrossingState.EXITING_DOORWAY:
                 if in_outside:
                     st.crossed_outer_to_outside = True
                     st.confirm_frames += 1
                     st.abort_frames = 0
+                    st.dest_frames_seen += 1
+                    st.dest_last_dt = now_dt
+                    st.dest_last_bbox = person.bbox
+                    st.dest_last_conf = person.confidence
+                    st.dest_last_kps = person.keypoints
+                    if raw_frame is not None:
+                        st.dest_last_frame = raw_frame.copy()
                 elif in_inside:
+                    st.mask_pending = False
                     st.crossed_outer_to_outside = False
                     st.confirm_frames = 0
+                    st.dest_frames_seen = 0
+                    st.dest_last_frame = None
                     st.abort_frames += 1
                 else:
                     st.abort_frames = 0
@@ -1058,44 +1551,92 @@ class InsideLineCrossingEngine:
 
                 timed_out = st.pending_since_mono is not None and (now_m - st.pending_since_mono) > pending_timeout
                 if st.abort_frames >= cancel_req or timed_out:
-                    st.crossed_inner_to_door = False
-                    st.crossed_outer_to_outside = False
-                    st.confirm_frames = 0
-                    st.abort_frames = 0
-                    st.pending_since_mono = None
-                    st.state = CrossingState.INSIDE
-                elif st.crossed_inner_to_door and st.crossed_outer_to_outside and st.confirm_frames >= confirm_req:
-                    st.crossed_inner_to_door = False
-                    st.crossed_outer_to_outside = False
-                    st.confirm_frames = 0
-                    st.abort_frames = 0
-                    st.pending_since_mono = None
-                    st.state = CrossingState.EXIT_CONFIRMED
-                    if (now_m - st.last_exit_trigger_mono) >= cooldown:
-                        st.last_exit_trigger_mono = now_m
-                        st.last_entry_trigger_mono = -1e9
-                        person.crossing_direction = CrossingDirection.EXIT
+                    if timed_out and st.mask_pending and (now_m - st.last_uncertain_mono) >= cooldown:
+                        st.last_uncertain_mono = now_m
                         events.append(
-                            CrossingResult(
-                                camera_id=self.camera_id,
-                                track_id=person.track_id,
-                                event_type=self.exit_event_type,
-                                event_status=EventStatus.CONFIRMED,
-                                direction=CrossingDirection.EXIT,
-                                confidence=person.confidence,
-                                full_body_validated=True,
-                                validation_reason="doorway_inside_to_outside_region_confirmed",
-                                state=CrossingState.EXIT_CONFIRMED,
-                                timestamp=now_dt,
-                                bbox=person.bbox,
-                                keypoints=person.keypoints,
-                                snapshot_time=st.passage_time,
-                                frame_snapshot=st.snapshot(raw_frame),
+                            self._make_uncertain_event(
+                                person.track_id,
+                                CrossingDirection.EXIT,
+                                "partial_mask_exit_timeout_pending",
+                                st,
+                                now_dt,
+                                person.bbox,
+                                person.confidence,
+                                person.keypoints,
+                                raw_frame,
                             )
                         )
+                    st.mask_pending = False
+                    st.crossed_inner_to_door = False
+                    st.crossed_outer_to_outside = False
+                    st.confirm_frames = 0
+                    st.abort_frames = 0
+                    st.pending_since_mono = None
+                    st.dest_frames_seen = 0
+                    st.dest_last_frame = None
+                    st.state = CrossingState.INSIDE
+                elif st.crossed_inner_to_door and st.crossed_outer_to_outside and st.confirm_frames >= confirm_req:
+                    seg_res = None
+                    mask_verified = True
+                    if self.segmentation_engine is not None and raw_frame is not None and float(raw_frame.std()) >= 1.5:
+                        seg_res = self.segmentation_engine.segment_person(raw_frame, person.bbox)
+                        mask_verified, _frac, _mreason = verify_full_body_mask_in_polygon(seg_res, outside_pts)
+                    if not mask_verified:
+                        st.mask_pending = True
+                    else:
+                        st.mask_pending = False
+                        st.crossed_inner_to_door = False
+                        st.crossed_outer_to_outside = False
+                        st.confirm_frames = 0
+                        st.abort_frames = 0
+                        st.pending_since_mono = None
+                        st.dest_frames_seen = 0
+                        st.dest_last_frame = None
+                        st.state = CrossingState.EXIT_CONFIRMED
+                        if (now_m - st.last_exit_trigger_mono) >= cooldown:
+                            st.last_exit_trigger_mono = now_m
+                            st.last_entry_trigger_mono = -1e9
+                            person.crossing_direction = CrossingDirection.EXIT
+                            p_bbox = st.passage_bbox
+                            st.passage_bbox = None
+                            events.append(
+                                CrossingResult(
+                                    camera_id=self.camera_id,
+                                    track_id=person.track_id,
+                                    event_type=self.exit_event_type,
+                                    event_status=EventStatus.CONFIRMED,
+                                    direction=CrossingDirection.EXIT,
+                                    confidence=person.confidence,
+                                    full_body_validated=True,
+                                    validation_reason="doorway_inside_to_outside_region_confirmed",
+                                    state=CrossingState.EXIT_CONFIRMED,
+                                    timestamp=now_dt,
+                                    bbox=person.bbox,
+                                    keypoints=person.keypoints,
+                                    snapshot_time=st.passage_time,
+                                    frame_snapshot=st.snapshot(raw_frame),
+                                    snapshot_bbox=p_bbox or person.bbox,
+                                    segmentation_result=seg_res,
+                                )
+                            )
 
             st.last_foot = foot
+            st.prev_door_dist = d_door
             if not preserve_existing_state or events:
                 person.crossing_state = st.state
+
+            is_in_side = in_inside or st.state in (
+                CrossingState.INSIDE,
+                CrossingState.APPROACHING_EXIT,
+                CrossingState.EXITING_DOORWAY,
+            )
+            self._populate_workflow_status(
+                person,
+                st,
+                d_door if not is_in_side else 1e6,
+                d_door if is_in_side else 1e6,
+                deadband,
+                events,
+            )
 
         return tracked_persons, events

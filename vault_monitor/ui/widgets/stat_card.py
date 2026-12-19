@@ -9,22 +9,37 @@ from PySide6.QtWidgets import QFrame, QLabel, QVBoxLayout
 class StatCard(QFrame):
     """Dashboard KPI card displaying title, prominent metric, and secondary detail."""
 
-    def __init__(self, title: str, initial_value: str = "0", subtitle: str = "", accent: str = "#388bfd") -> None:
+    def __init__(
+        self,
+        title: str,
+        initial_value: str = "0",
+        subtitle: str = "",
+        accent: str = "#388bfd",
+        compact: bool = False,
+    ) -> None:
         super().__init__()
+        self._compact = compact
         self.setObjectName("Card")
-        self.setMinimumHeight(88)
+        self.setMinimumHeight(56 if compact else 88)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(2)
+        if compact:
+            layout.setContentsMargins(10, 5, 10, 5)
+            layout.setSpacing(1)
+        else:
+            layout.setContentsMargins(14, 10, 14, 10)
+            layout.setSpacing(2)
 
         self.title_label = QLabel(title)
-        self.title_label.setStyleSheet("color: #8b949e; font-size: 11px; font-weight: 600; text-transform: uppercase;")
+        t_sz = "10px" if compact else "11px"
+        self.title_label.setStyleSheet(f"color: #8b949e; font-size: {t_sz}; font-weight: 600; text-transform: uppercase;")
 
         self.value_label = QLabel(initial_value)
-        self.value_label.setStyleSheet(f"color: {accent}; font-size: 22px; font-weight: 700;")
+        self._val_sz = "18px" if compact else "22px"
+        self.value_label.setStyleSheet(f"color: {accent}; font-size: {self._val_sz}; font-weight: 700;")
 
         self.subtitle_label = QLabel(subtitle)
-        self.subtitle_label.setStyleSheet("color: #8b949e; font-size: 11px;")
+        s_sz = "10px" if compact else "11px"
+        self.subtitle_label.setStyleSheet(f"color: #8b949e; font-size: {s_sz};")
         self.subtitle_label.setWordWrap(True)
 
         layout.addWidget(self.title_label)
@@ -34,7 +49,8 @@ class StatCard(QFrame):
     def set_data(self, value: str, subtitle: str | None = None, accent: str | None = None) -> None:
         self.value_label.setText(value)
         if accent:
-            self.value_label.setStyleSheet(f"color: {accent}; font-size: 22px; font-weight: 700;")
+            sz = getattr(self, "_val_sz", "22px")
+            self.value_label.setStyleSheet(f"color: {accent}; font-size: {sz}; font-weight: 700;")
         if subtitle is not None:
             self.subtitle_label.setText(subtitle)
 

@@ -91,6 +91,27 @@ class RFIDVerificationStatus(str, Enum):
     NOT_APPLICABLE = "NOT_APPLICABLE"
 
 
+class LocationStatus(str, Enum):
+    INSIDE = "INSIDE"
+    OUTSIDE = "OUTSIDE"
+    UNKNOWN = "UNKNOWN"
+
+
+class ActivityStatus(str, Enum):
+    PERSON_DETECTED = "PERSON_DETECTED"
+    APPROACHING_VAULT = "APPROACHING_VAULT"
+    NEAR_ENTRANCE = "NEAR_ENTRANCE"
+    ENTERING_VAULT = "ENTERING_VAULT"
+    ENTERED_VAULT = "ENTERED_VAULT"
+    INSIDE_VAULT = "INSIDE_VAULT"
+    APPROACHING_EXIT = "APPROACHING_EXIT"
+    NEAR_EXIT = "NEAR_EXIT"
+    EXITING_VAULT = "EXITING_VAULT"
+    EXITED_VAULT = "EXITED_VAULT"
+    OUTSIDE_VAULT = "OUTSIDE_VAULT"
+    PENDING_VERIFICATION = "PENDING_VERIFICATION"
+
+
 class AlertSeverity(str, Enum):
     INFO = "INFO"
     WARNING = "WARNING"
@@ -157,6 +178,9 @@ class TrackedPerson:
     room_visible: bool | None = None
     center_point: tuple[float, float] = (0.0, 0.0)
     head_point: tuple[float, float] = (0.0, 0.0)
+    location_status: str = "UNKNOWN"
+    activity_status: str = "PERSON_DETECTED"
+    activity_message: str = ""
     timestamp: datetime = field(default_factory=datetime.utcnow)
 
 
@@ -175,6 +199,8 @@ class CrossingResult:
     bbox: tuple[float, float, float, float]
     keypoints: list[tuple[float, float, float]] | None = None
     frame_snapshot: Any = None  # Original raw BGR numpy frame
+    snapshot_bbox: tuple[float, float, float, float] | None = None
+    segmentation_result: Any = None
     run_id: int | None = None
     snapshot_time: datetime | None = None
 

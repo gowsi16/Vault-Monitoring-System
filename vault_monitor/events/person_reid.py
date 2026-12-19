@@ -1,0 +1,1292 @@
+"""Permanent Person Re-Identification, Segmentation, Appearance Analysis, and Snapshot QC Service."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Callable
+
+import numpy as np
+
+from vault_monitor.ai.appearance import compute_attribute_similarity, extract_appearance_features
+from vault_monitor.ai.identity import Encoder
+from vault_monitor.ai.segmentation import PersonSegmentationEngine, SegmentationResult, SegmenterProtocol
+from vault_monitor.config import AIConfig, SnapshotConfig
+from vault_monitor.database.person_db import PersonIdentityDB
+from vault_monitor.events.alert_manager import AlertManager
+from vault_monitor.events.snapshot_manager import SnapshotCaptureManager
+from vault_monitor.events.snapshot_quality import (
+    FrameCandidate,
+    SnapshotQualityAssessment,
+    evaluate_snapshot_quality,
+    select_best_frame_candidate,
+)
+from vault_monitor.models.schemas import (
+    ActivityStatus,
+    AlertCategory,
+    AlertSeverity,
+    CrossingState,
+    EventOut,
+    EventType,
+    LocationStatus,
+    SessionOut,
+    TrackedPerson,
+)
+
+logger = logging.getLogger(__name__)
+
+CONFIRMED_REID_EVENTS = {
+    EventType.VAULT_ENTRY,
+    EventType.VAULT_EXIT,
+    EventType.OUTSIDE_ENTRY,
+    EventType.OUTSIDE_EXIT,
+    EventType.OUTSIDE_ARRIVAL,
+}
+
+_NEUTRAL_COLOURS = {"Unknown", "Black", "White", "Grey", "Charcoal", "Dark"}
+
+
+def format_activity_message(person_label: str, activity_status: str, camera_id: int) -> str:
+    """Format clear human-readable movement description for live dashboard and timeline."""
+    subject = (
+        person_label
+        if (person_label and not person_label.upper().startswith("UNKNOWN"))
+        else "UNKNOWN / IDENTITY PENDING"
+    )
+    if activity_status == ActivityStatus.PERSON_DETECTED.value:
+        cam_side = "outside camera" if camera_id == 1 else "inside camera"
+        return f"{subject} detected by {cam_side}."
+    if activity_status == ActivityStatus.APPROACHING_VAULT.value:
+        return f"{subject} is approaching the vault entrance."
+    if activity_status == ActivityStatus.NEAR_ENTRANCE.value:
+        return f"{subject} is near the entrance."
+    if activity_status == ActivityStatus.ENTERING_VAULT.value:
+        return f"{subject} is entering the vault."
+    if activity_status == ActivityStatus.ENTERED_VAULT.value:
+        return f"{subject} has fully entered the vault."
+    if activity_status == ActivityStatus.INSIDE_VAULT.value:
+        return f"{subject} is inside the vault."
+    if activity_status == ActivityStatus.APPROACHING_EXIT.value:
+        return f"{subject} is approaching the exit."
+    if activity_status == ActivityStatus.NEAR_EXIT.value:
+        return f"{subject} is near the exit."
+    if activity_status == ActivityStatus.EXITING_VAULT.value:
+        return f"{subject} is exiting the vault."
+    if activity_status == ActivityStatus.EXITED_VAULT.value:
+        return f"{subject} has fully exited the vault."
+    if activity_status == ActivityStatus.PENDING_VERIFICATION.value:
+        return f"{subject} movement or identity is pending verification."
+    return f"{subject} is outside the vault."
+
+
+@dataclass
+class ReIDOutcome:
+    """Result of identifying or registering a person for a confirmed entry/exit event."""
+
+    permanent_person_id: int | None
+    person_label: str
+    verification_status: str  # MATCHED_EXISTING | NEW_PERSON_REGISTERED | UNKNOWN / PENDING VERIFICATION
+    similarity: float
+    previous_vault_status: str
+    updated_vault_status: str
+    segmentation_status: str
+    snapshot_path: str | None
+    mask_path: str | None
+    isolated_image_path: str | None
+    quality_score: float
+    quality_warning: str
+    appearance_features: dict[str, Any]
+    report: dict[str, Any] | None = None
+
+
+@dataclass
+class _DetectTrackState:
+    frames_seen: int = 0
+    initial_snapped: bool = False
+    report_logged: bool = False
+    last_recheck_mono: float = 0.0
+    last_seen_mono: float = 0.0
+    last_similarity: float = 0.0
+    last_verification: str = ""
+    last_snapshot_path: str | None = None
+    last_activity_status: str = ""
+    last_activity_pid: int | None = None
+
+
+@dataclass
+class _PendingRetry:
+    event_id: int
+    camera_id: int
+    camera_name: str
+    event_type: EventType
+    track_id: int
+    session_id: int | None
+    run_id: int | None
+    created_monotonic: float
+    expires_at: float
+    best_quality: float
+    was_blurry: bool
+    is_synthetic_flat: bool
+    permanent_person_id: int | None
+    person_label: str
+    previous_vault_status: str
+    updated_vault_status: str
+
+
+def _cosine_similarity(vec_a: list[float] | np.ndarray, vec_b: list[float] | np.ndarray) -> float:
+    a = np.asarray(vec_a, dtype=np.float32).ravel()
+    b = np.asarray(vec_b, dtype=np.float32).ravel()
+    if a.size == 0 or b.size == 0 or a.shape != b.shape:
+        return 0.0
+    na = float(np.linalg.norm(a))
+    nb = float(np.linalg.norm(b))
+    if na < 1e-8 or nb < 1e-8:
+        return 0.0
+    return float(max(0.0, min(1.0, float(np.dot(a, b) / (na * nb)))))
+
+
+def _has_distinct_colour_conflict(feat_a: dict[str, Any], feat_b: dict[str, Any]) -> bool:
+    u_a = str(feat_a.get("upper_body", {}).get("shirt_colour", "Unknown")).split()[0]
+    u_b = str(feat_b.get("upper_body", {}).get("shirt_colour", "Unknown")).split()[0]
+    if u_a not in _NEUTRAL_COLOURS and u_b not in _NEUTRAL_COLOURS and u_a != u_b:
+        return True
+    l_a = str(feat_a.get("lower_body", {}).get("pant_colour", "Unknown")).split()[0]
+    l_b = str(feat_b.get("lower_body", {}).get("pant_colour", "Unknown")).split()[0]
+    if l_a not in _NEUTRAL_COLOURS and l_b not in _NEUTRAL_COLOURS and l_a != l_b:
+        return True
+    return False
+
+
+class PermanentPersonReIDService:
+    """Orchestrates person segmentation, appearance extraction, OSNet Re-ID, and quality retries."""
+
+    def __init__(
+        self,
+        person_db: PersonIdentityDB,
+        segmentation_engine: PersonSegmentationEngine | SegmenterProtocol,
+        snapshot_manager: SnapshotCaptureManager,
+        ai_config: AIConfig | None = None,
+        snapshot_config: SnapshotConfig | None = None,
+        alert_manager: AlertManager | None = None,
+        encoder: Callable[[np.ndarray], tuple[np.ndarray, np.ndarray, str] | None] | None = None,
+    ) -> None:
+        self.person_db = person_db
+        self.segmentation_engine = segmentation_engine
+        self.snapshot_manager = snapshot_manager
+        self.ai_config = ai_config or AIConfig()
+        self.snapshot_config = snapshot_config or SnapshotConfig()
+        self.alert_manager = alert_manager
+        self.encoder: Callable[[np.ndarray], Any] = encoder if encoder is not None else Encoder()
+
+        self._lock = threading.RLock()
+        self._recent_frames: dict[int, deque[tuple[float, datetime, np.ndarray, dict[int, tuple[tuple[float, float, float, float], float, list[tuple[float, float, float]] | None]]]]] = {}
+        self._session_person_map: dict[int, tuple[int, str]] = {}
+        self._track_person_map: dict[tuple[int, int], tuple[int, str, float, float]] = {}
+        self._detect_states: dict[tuple[int, int], _DetectTrackState] = {}
+        self._processed_events: set[int] = set()
+        self._pending_retries: dict[tuple[int, int], _PendingRetry] = {}
+
+    def update_config(
+        self,
+        ai_config: AIConfig | None = None,
+        snapshot_config: SnapshotConfig | None = None,
+    ) -> None:
+        with self._lock:
+            if ai_config is not None:
+                self.ai_config = ai_config
+            if snapshot_config is not None:
+                self.snapshot_config = snapshot_config
+
+    def reset_runtime_caches(self) -> None:
+        """Clear ephemeral per-run buffers without touching the persistent permanent person DB."""
+        with self._lock:
+            self._recent_frames.clear()
+            self._track_person_map.clear()
+            self._detect_states.clear()
+            self._pending_retries.clear()
+
+    def get_person_label_for_session(self, session_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            mapped = self._session_person_map.get(session_id)
+        if not mapped:
+            return None
+        pid, label = mapped
+        person = self.person_db.get_person(pid)
+        if person:
+            return person
+        return {"person_id": pid, "person_label": label}
+
+    def get_person_for_track(self, camera_id: int, track_id: int) -> dict[str, Any] | None:
+        """Return currently resolved permanent identity info (label, similarity) for a live track."""
+        with self._lock:
+            mapped = self._track_person_map.get((camera_id, track_id))
+            dst = self._detect_states.get((camera_id, track_id))
+        if mapped:
+            pid, label, sim, _ = mapped
+            return {"person_id": pid, "person_label": label, "similarity": sim}
+        if dst and dst.last_verification:
+            return {"person_id": None, "person_label": dst.last_verification, "similarity": dst.last_similarity}
+        return None
+
+    def observe_frame(
+        self,
+        camera_id: int,
+        tracked_persons: list[TrackedPerson],
+        frame_bgr: np.ndarray,
+        now_dt: datetime,
+        camera_name: str = "",
+        allow_detection_capture: bool = False,
+        run_id: int | None = None,
+    ) -> None:
+        """Record recent candidates, run retry QC upgrades, and auto-snap/recheck detected persons."""
+        now_m = time.monotonic()
+        track_meta: dict[int, tuple[tuple[float, float, float, float], float, list[tuple[float, float, float]] | None]] = {
+            int(p.track_id): (tuple(p.bbox), float(p.confidence), p.keypoints)
+            for p in tracked_persons
+        }
+
+        expired: list[tuple[tuple[int, int], _PendingRetry]] = []
+        upgrades: list[tuple[tuple[int, int], _PendingRetry, tuple[tuple[float, float, float, float], float, list[tuple[float, float, float]] | None], SnapshotQualityAssessment]] = []
+        detect_tasks: list[tuple[TrackedPerson, bool]] = []
+        min_det_frames = max(1, int(getattr(self.ai_config, "detect_snap_min_frames", 4)))
+        recheck_sec = max(1.0, float(getattr(self.ai_config, "recheck_interval_seconds", 3.0)))
+
+        with self._lock:
+            buf = self._recent_frames.get(camera_id)
+            if buf is None:
+                buf = deque(maxlen=6)
+                self._recent_frames[camera_id] = buf
+            while buf and (now_m - buf[0][0]) > 2.5:
+                buf.popleft()
+            buf.append((now_m, now_dt, frame_bgr, track_meta))
+
+            # Prune stale track mappings older than 2 minutes & detection states > 15s
+            stale_tracks = [k for k, v in self._track_person_map.items() if (now_m - v[3]) > 120.0]
+            for k in stale_tracks:
+                self._track_person_map.pop(k, None)
+            stale_det = [k for k, v in self._detect_states.items() if (now_m - v.last_seen_mono) > 15.0]
+            for k in stale_det:
+                self._detect_states.pop(k, None)
+
+            for key, pending in list(self._pending_retries.items()):
+                if key[0] != camera_id:
+                    continue
+                if now_m >= pending.expires_at:
+                    expired.append((key, pending))
+                    self._pending_retries.pop(key, None)
+                    continue
+                meta = track_meta.get(pending.track_id)
+                if meta is None:
+                    continue
+                assessment = evaluate_snapshot_quality(
+                    frame_bgr=frame_bgr,
+                    bbox=meta[0],
+                    confidence=meta[1],
+                    min_blur_variance=self.snapshot_config.min_blur_variance,
+                    keypoints=meta[2],
+                )
+                if (not assessment.is_blurry) and (
+                    pending.was_blurry or assessment.quality_score > pending.best_quality + 0.05
+                ):
+                    upgrades.append((key, pending, meta, assessment))
+
+            if allow_detection_capture and frame_bgr is not None and frame_bgr.size > 0:
+                for p in tracked_persons:
+                    bw = p.bbox[2] - p.bbox[0]
+                    bh = p.bbox[3] - p.bbox[1]
+                    if bw < 20.0 or bh < 50.0:
+                        continue
+                    dkey = (camera_id, int(p.track_id))
+                    dst = self._detect_states.get(dkey)
+                    if dst is None:
+                        dst = _DetectTrackState(last_seen_mono=now_m)
+                        self._detect_states[dkey] = dst
+                    dst.frames_seen += 1
+                    dst.last_seen_mono = now_m
+
+                    in_doorway_transition = p.crossing_state in (
+                        CrossingState.ENTERING_DOORWAY,
+                        CrossingState.EXITING_DOORWAY,
+                    )
+                    if not dst.initial_snapped:
+                        if dst.frames_seen >= min_det_frames and not in_doorway_transition:
+                            detect_tasks.append((p, False))
+                    elif (now_m - dst.last_recheck_mono) >= recheck_sec and not in_doorway_transition:
+                        dst.last_recheck_mono = now_m
+                        detect_tasks.append((p, True))
+
+        # Apply retry quality upgrades outside frame-buffer lock
+        for key, pending, meta, assessment in upgrades:
+            self._apply_retry_upgrade(key, pending, frame_bgr, meta, assessment, now_dt)
+
+        # Execute live detection snap / person_db storage / periodic recheck
+        for person, is_recheck in detect_tasks:
+            self._process_detection_and_recheck(
+                camera_id=camera_id,
+                camera_name=camera_name or f"Camera {camera_id}",
+                person=person,
+                frame_bgr=frame_bgr,
+                now_dt=now_dt,
+                now_m=now_m,
+                is_recheck=is_recheck,
+                run_id=run_id,
+            )
+
+        # Populate live movement descriptions and record chronological stage transitions
+        eff_cam_name = camera_name or f"Camera {camera_id}"
+        activity_records: list[tuple[int | None, str, int, str, str, str]] = []
+        with self._lock:
+            for p in tracked_persons:
+                tid = int(p.track_id)
+                mapped = self._track_person_map.get((camera_id, tid))
+                pid = mapped[0] if mapped else None
+                label = mapped[1] if mapped else "UNKNOWN / IDENTITY PENDING"
+                act_status = p.activity_status or (
+                    ActivityStatus.PERSON_DETECTED.value if camera_id == 1 else ActivityStatus.OUTSIDE_VAULT.value
+                )
+                loc_status = p.location_status or LocationStatus.OUTSIDE.value
+                msg = format_activity_message(label, act_status, camera_id)
+                p.activity_status = act_status
+                p.location_status = loc_status
+                p.activity_message = msg
+
+                dst = self._detect_states.get((camera_id, tid))
+                if pid is not None or act_status == ActivityStatus.PENDING_VERIFICATION.value:
+                    prev_act = dst.last_activity_status if dst is not None else ""
+                    prev_pid = dst.last_activity_pid if dst is not None else None
+                    if prev_act != act_status or prev_pid != pid:
+                        if dst is None:
+                            dst = _DetectTrackState(last_seen_mono=now_m)
+                            self._detect_states[(camera_id, tid)] = dst
+                        dst.last_activity_status = act_status
+                        dst.last_activity_pid = pid
+                        activity_records.append((pid, label, tid, loc_status, act_status, msg))
+
+        for pid, label, tid, loc_status, act_status, msg in activity_records:
+            self.person_db.record_activity(
+                person_id=pid,
+                person_label=label,
+                camera_id=camera_id,
+                camera_name=eff_cam_name,
+                track_id=tid,
+                timestamp=now_dt,
+                location_status=loc_status,
+                activity_status=act_status,
+                description=msg,
+                update_location=False,
+            )
+
+        # Emit image quality warnings for retries that expired still blurry
+        for _, pending in expired:
+            if pending.was_blurry and not pending.is_synthetic_flat and self.alert_manager is not None:
+                self.alert_manager.emit_alert(
+                    category=AlertCategory.PROCESSING_FAILURE,
+                    severity=AlertSeverity.WARNING,
+                    title="Snapshot Quality Warning",
+                    message=(
+                        f"Usable sharp full-body snapshot unavailable for Event #{pending.event_id} "
+                        f"({pending.camera_name} track {pending.track_id}) within retry window."
+                    ),
+                    camera_id=pending.camera_id,
+                    event_id=pending.event_id,
+                    session_id=pending.session_id,
+                    track_id=pending.track_id,
+                    dedup_key=f"snap_qc_warn_{pending.event_id}",
+                    dedup_window_sec=30.0,
+                    timestamp=now_dt,
+                    run_id=pending.run_id,
+                )
+
+    def _collect_track_candidates(
+        self,
+        camera_id: int,
+        track_id: int,
+        fallback_frame: np.ndarray | None,
+        fallback_bbox: tuple[float, float, float, float] | None,
+        fallback_conf: float,
+        fallback_ts: datetime,
+        fallback_kps: list[tuple[float, float, float]] | None,
+    ) -> list[FrameCandidate]:
+        candidates: list[FrameCandidate] = []
+        with self._lock:
+            buf = list(self._recent_frames.get(camera_id, ()))
+        for _, ts, frm, meta in buf:
+            item = meta.get(track_id)
+            if item is not None:
+                candidates.append(
+                    FrameCandidate(
+                        frame=frm,
+                        bbox=item[0],
+                        confidence=item[1],
+                        timestamp=ts,
+                        keypoints=item[2],
+                    )
+                )
+        if fallback_frame is not None and fallback_bbox is not None:
+            candidates.append(
+                FrameCandidate(
+                    frame=fallback_frame,
+                    bbox=fallback_bbox,
+                    confidence=fallback_conf,
+                    timestamp=fallback_ts,
+                    keypoints=fallback_kps,
+                )
+            )
+        return candidates
+
+    def _extract_features_and_embedding(
+        self,
+        frame_bgr: np.ndarray,
+        bbox: tuple[float, float, float, float],
+        seg_override: SegmentationResult | None = None,
+    ) -> tuple[SegmentationResult, dict[str, Any], list[float] | None]:
+        seg = (
+            seg_override
+            if (seg_override is not None and seg_override.segmented)
+            else self.segmentation_engine.segment_person(frame_bgr, bbox)
+        )
+        features = extract_appearance_features(seg.raw_crop_bgr, mask_crop=seg.mask_crop)
+        emb_input = seg.isolated_crop_bgr if seg.segmented else seg.raw_crop_bgr
+        emb_list: list[float] | None = None
+        try:
+            encoded = self.encoder(emb_input)
+            if encoded is None and seg.segmented:
+                encoded = self.encoder(seg.raw_crop_bgr)
+            if encoded is not None and len(encoded) >= 1 and encoded[0] is not None:
+                deep = np.asarray(encoded[0], dtype=np.float32).ravel()
+                if deep.size > 0 and np.linalg.norm(deep) > 1e-8:
+                    emb_list = [float(x) for x in deep.tolist()]
+        except Exception:
+            logger.exception("OSNet embedding extraction failed")
+        return seg, features, emb_list
+
+    def _score_candidate(
+        self,
+        emb_list: list[float],
+        features: dict[str, Any],
+        person: dict[str, Any],
+    ) -> float:
+        p_embs = person.get("osnet_embeddings") or []
+        if not p_embs:
+            return 0.0
+        deep_sim = max(_cosine_similarity(emb_list, e) for e in p_embs)
+        p_feat = person.get("appearance_features") or {}
+        attr_sim = compute_attribute_similarity(features, p_feat) if p_feat else deep_sim
+        combined = 0.78 * deep_sim + 0.22 * attr_sim
+        if p_feat and _has_distinct_colour_conflict(features, p_feat):
+            combined *= 0.85
+        return float(max(0.0, min(1.0, combined)))
+
+    def _resolve_identity(
+        self,
+        emb_list: list[float] | None,
+        features: dict[str, Any],
+        camera_id: int,
+        track_id: int,
+        session_id: int | None,
+    ) -> tuple[int | None, str, str, float, str]:
+        """Match against registered permanent people without ever forcing a dubious identity."""
+        persons = self.person_db.list_persons(include_embeddings=True)
+
+        # Continuity hints from active vault session or active per-camera tracker ID
+        continuity_pid: int | None = None
+        with self._lock:
+            if session_id is not None and session_id in self._session_person_map:
+                continuity_pid = self._session_person_map[session_id][0]
+            elif (camera_id, track_id) in self._track_person_map:
+                continuity_pid = self._track_person_map[(camera_id, track_id)][0]
+
+        if emb_list is None:
+            # Flat/small/unusable crop for OSNet -> never invent matches across distinct visits
+            if continuity_pid is not None:
+                matched = next((p for p in persons if p["person_id"] == continuity_pid), None)
+                if matched:
+                    p_feat = matched.get("appearance_features") or {}
+                    attr_sim = compute_attribute_similarity(features, p_feat) if p_feat else 0.75
+                    if not (p_feat and _has_distinct_colour_conflict(features, p_feat)):
+                        return (
+                            matched["person_id"],
+                            matched["person_label"],
+                            "MATCHED_EXISTING",
+                            round(attr_sim, 4),
+                            matched.get("vault_status", "OUTSIDE"),
+                        )
+            return None, "UNKNOWN / PENDING VERIFICATION", "UNKNOWN / PENDING VERIFICATION", 0.0, "OUTSIDE"
+
+        if not persons:
+            return None, "", "NEW_PERSON_REGISTERED", 1.0, "OUTSIDE"
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for p in persons:
+            s = self._score_candidate(emb_list, features, p)
+            scored.append((s, p))
+        scored.sort(key=lambda item: item[0], reverse=True)
+
+        best_score, best_person = scored[0]
+        second_score = scored[1][0] if len(scored) > 1 else 0.0
+
+        # Continuity boost validation: confirm existing session/track unless appearance strongly contradicts
+        if continuity_pid is not None:
+            cont_item = next(((s, p) for s, p in scored if p["person_id"] == continuity_pid), None)
+            if cont_item is not None:
+                c_score, c_person = cont_item
+                if c_score >= 0.55 and not _has_distinct_colour_conflict(features, c_person.get("appearance_features") or {}):
+                    return (
+                        c_person["person_id"],
+                        c_person["person_label"],
+                        "MATCHED_EXISTING",
+                        round(c_score, 4),
+                        c_person.get("vault_status", "OUTSIDE"),
+                    )
+
+        match_thresh = float(self.ai_config.reid_match_threshold)
+        uncertain_thresh = float(self.ai_config.reid_uncertain_threshold)
+        margin_thresh = float(self.ai_config.reid_margin_threshold)
+
+        if best_score >= match_thresh:
+            if len(scored) > 1 and (best_score - second_score) < margin_thresh:
+                return (
+                    None,
+                    "UNKNOWN / PENDING VERIFICATION",
+                    "UNKNOWN / PENDING VERIFICATION",
+                    round(best_score, 4),
+                    "OUTSIDE",
+                )
+            return (
+                best_person["person_id"],
+                best_person["person_label"],
+                "MATCHED_EXISTING",
+                round(best_score, 4),
+                best_person.get("vault_status", "OUTSIDE"),
+            )
+
+        if best_score >= uncertain_thresh:
+            return (
+                None,
+                "UNKNOWN / PENDING VERIFICATION",
+                "UNKNOWN / PENDING VERIFICATION",
+                round(best_score, 4),
+                "OUTSIDE",
+            )
+
+        return None, "", "NEW_PERSON_REGISTERED", round(1.0 - best_score, 4), "OUTSIDE"
+
+    def process_confirmed_event(
+        self,
+        event: EventOut,
+        raw_frame: np.ndarray | None,
+        bbox: tuple[float, float, float, float] | None,
+        keypoints: list[tuple[float, float, float]] | None = None,
+        session: SessionOut | None = None,
+        run_id: int | None = None,
+        seg_result: SegmentationResult | None = None,
+    ) -> ReIDOutcome | None:
+        """Run full Snapshot QC -> Segmentation -> Appearance -> OSNet Re-ID for a confirmed crossing."""
+        if event.event_type not in CONFIRMED_REID_EVENTS:
+            return None
+        with self._lock:
+            if event.id in self._processed_events:
+                return None
+            self._processed_events.add(event.id)
+
+        if raw_frame is None or bbox is None:
+            return None
+
+        det_conf = float(getattr(event, "detection_confidence", 1.0))
+        candidates = self._collect_track_candidates(
+            camera_id=event.camera_id,
+            track_id=event.track_id,
+            fallback_frame=raw_frame,
+            fallback_bbox=bbox,
+            fallback_conf=det_conf,
+            fallback_ts=event.timestamp,
+            fallback_kps=keypoints,
+        )
+        best_cand, assessment = select_best_frame_candidate(
+            candidates,
+            min_blur_variance=self.snapshot_config.min_blur_variance,
+        )
+        chosen_frame = best_cand.frame if best_cand is not None else raw_frame
+        chosen_bbox = best_cand.bbox if best_cand is not None else bbox
+        if assessment is None:
+            assessment = evaluate_snapshot_quality(
+                chosen_frame,
+                chosen_bbox,
+                confidence=det_conf,
+                min_blur_variance=self.snapshot_config.min_blur_variance,
+                keypoints=keypoints,
+            )
+
+        seg_override = seg_result if (seg_result is not None and chosen_frame is raw_frame) else None
+        seg, features, emb_list = self._extract_features_and_embedding(
+            chosen_frame, chosen_bbox, seg_override=seg_override
+        )
+        best_frame_copy = chosen_frame if best_cand is not None and best_cand.frame is not raw_frame else None
+        iso_to_save = seg.isolated_rgba if seg.isolated_rgba is not None else seg.isolated_crop_bgr
+        assets = self.snapshot_manager.save_identity_assets(
+            event_id=event.id,
+            timestamp=event.timestamp,
+            isolated_image=iso_to_save,
+            mask_crop=seg.mask_crop,
+            best_frame=best_frame_copy,
+        )
+        effective_snap = assets["best_snapshot_path"] or event.snapshot_path
+
+        session_id = session.id if session is not None else event.session_id
+        pid, label, verif_status, sim, prev_status, emb_list = self._multi_frame_resolve(
+            emb_list=emb_list,
+            features=features,
+            candidates=candidates,
+            chosen_frame=chosen_frame,
+            camera_id=event.camera_id,
+            track_id=event.track_id,
+            session_id=session_id,
+        )
+
+        is_vault_entry = event.event_type == EventType.VAULT_ENTRY
+        is_vault_exit = event.event_type == EventType.VAULT_EXIT
+        if is_vault_entry:
+            updated_status = "INSIDE"
+        elif is_vault_exit:
+            updated_status = "OUTSIDE"
+        else:
+            updated_status = prev_status or "OUTSIDE"
+
+        if verif_status == "NEW_PERSON_REGISTERED":
+            created = self.person_db.register_new_person(
+                timestamp=event.timestamp,
+                vault_status=updated_status,
+                quality_score=assessment.quality_score,
+                original_snapshot_path=event.snapshot_path or effective_snap,
+                best_snapshot_path=effective_snap,
+                mask_path=assets["mask_path"],
+                isolated_image_path=assets["isolated_image_path"],
+                embedding=emb_list,
+                appearance_features=features,
+                is_vault_entry=is_vault_entry,
+                is_vault_exit=is_vault_exit,
+            )
+            pid = int(created["person_id"])
+            label = str(created["person_label"])
+            sim = 1.0
+        elif verif_status == "MATCHED_EXISTING" and pid is not None:
+            self.person_db.update_person_observation(
+                person_id=pid,
+                timestamp=event.timestamp,
+                updated_vault_status=updated_status,
+                similarity=sim,
+                quality_score=assessment.quality_score,
+                snapshot_path=effective_snap,
+                mask_path=assets["mask_path"],
+                isolated_image_path=assets["isolated_image_path"],
+                embedding=emb_list,
+                appearance_features=features,
+                is_vault_entry=is_vault_entry,
+                is_vault_exit=is_vault_exit,
+            )
+        else:
+            updated_status = "PENDING VERIFICATION" if verif_status.startswith("UNKNOWN") else updated_status
+
+        is_vault_entry = event.event_type == EventType.VAULT_ENTRY
+        is_vault_exit = event.event_type == EventType.VAULT_EXIT
+        confirmed_act = (
+            ActivityStatus.ENTERED_VAULT.value
+            if is_vault_entry
+            else (
+                ActivityStatus.EXITED_VAULT.value
+                if is_vault_exit
+                else (
+                    ActivityStatus.ENTERING_VAULT.value
+                    if event.event_type == EventType.OUTSIDE_ENTRY
+                    else (
+                        ActivityStatus.OUTSIDE_VAULT.value
+                        if event.event_type == EventType.OUTSIDE_EXIT
+                        else ActivityStatus.NEAR_ENTRANCE.value
+                    )
+                )
+            )
+        )
+        confirmed_loc = (
+            LocationStatus.INSIDE.value
+            if is_vault_entry
+            else (LocationStatus.OUTSIDE.value if (is_vault_exit or updated_status == "OUTSIDE") else LocationStatus.UNKNOWN.value)
+        )
+        eff_label = label if pid is not None else "UNKNOWN / IDENTITY PENDING"
+        act_msg = format_activity_message(eff_label, confirmed_act, event.camera_id)
+
+        if pid is not None:
+            now_m = time.monotonic()
+            with self._lock:
+                self._track_person_map[(event.camera_id, event.track_id)] = (pid, label, round(float(sim), 4), now_m)
+                dst = self._detect_states.get((event.camera_id, event.track_id))
+                if dst is not None:
+                    dst.initial_snapped = True
+                    dst.report_logged = True
+                    dst.last_recheck_mono = now_m
+                    dst.last_similarity = float(sim)
+                    dst.last_verification = label
+                    dst.last_activity_status = confirmed_act
+                    dst.last_activity_pid = pid
+                if session_id is not None:
+                    self._session_person_map[session_id] = (pid, label)
+
+        self.person_db.record_activity(
+            person_id=pid,
+            person_label=eff_label,
+            camera_id=event.camera_id,
+            camera_name=event.camera_name,
+            track_id=event.track_id,
+            timestamp=event.timestamp,
+            location_status=confirmed_loc,
+            activity_status=confirmed_act if pid is not None else ActivityStatus.PENDING_VERIFICATION.value,
+            description=act_msg,
+            update_location=(is_vault_entry or is_vault_exit),
+        )
+
+        report = self.person_db.create_identity_report(
+            event_id=event.id,
+            run_id=run_id if run_id is not None else event.run_id,
+            timestamp=event.timestamp,
+            camera_id=event.camera_id,
+            camera_name=event.camera_name,
+            event_type=event.event_type.value,
+            permanent_person_id=pid,
+            person_label=label,
+            track_id=event.track_id,
+            snapshot_path=effective_snap,
+            mask_path=assets["mask_path"],
+            isolated_image_path=assets["isolated_image_path"],
+            segmentation_status=seg.status,
+            appearance_similarity=sim,
+            identity_verification_status=verif_status,
+            previous_vault_status=prev_status,
+            updated_vault_status=updated_status,
+            quality_score=assessment.quality_score,
+            quality_warning=assessment.warning,
+            appearance_summary=str(features.get("summary", "")),
+            appearance_features=features,
+        )
+
+        if effective_snap or assets["isolated_image_path"]:
+            self.person_db.record_observation(
+                person_id=pid,
+                camera_id=event.camera_id,
+                camera_name=event.camera_name,
+                track_id=event.track_id,
+                timestamp=event.timestamp,
+                original_snapshot=event.snapshot_path or effective_snap,
+                segmented_image=assets["isolated_image_path"],
+                segmentation_mask=assets["mask_path"],
+                bbox=chosen_bbox,
+                embedding=emb_list,
+                appearance_attributes=features,
+                quality_score=assessment.quality_score,
+                similarity_score=sim,
+                verification_status=verif_status,
+            )
+
+        # Schedule short retry window if the captured frame was blurry or clipped (except synthetic flat frames)
+        if (assessment.is_blurry or not assessment.is_full_body) and not assessment.is_synthetic_flat:
+            retry_window = max(0.2, float(self.snapshot_config.retry_window_seconds))
+            now_m = time.monotonic()
+            with self._lock:
+                self._pending_retries[(event.camera_id, event.track_id)] = _PendingRetry(
+                    event_id=event.id,
+                    camera_id=event.camera_id,
+                    camera_name=event.camera_name,
+                    event_type=event.event_type,
+                    track_id=event.track_id,
+                    session_id=session_id,
+                    run_id=run_id if run_id is not None else event.run_id,
+                    created_monotonic=now_m,
+                    expires_at=now_m + retry_window,
+                    best_quality=assessment.quality_score,
+                    was_blurry=assessment.is_blurry,
+                    is_synthetic_flat=assessment.is_synthetic_flat,
+                    permanent_person_id=pid,
+                    person_label=label,
+                    previous_vault_status=prev_status,
+                    updated_vault_status=updated_status,
+                )
+
+        return ReIDOutcome(
+            permanent_person_id=pid,
+            person_label=label,
+            verification_status=verif_status,
+            similarity=sim,
+            previous_vault_status=prev_status,
+            updated_vault_status=updated_status,
+            segmentation_status=seg.status,
+            snapshot_path=effective_snap,
+            mask_path=assets["mask_path"],
+            isolated_image_path=assets["isolated_image_path"],
+            quality_score=assessment.quality_score,
+            quality_warning=assessment.warning,
+            appearance_features=features,
+            report=report,
+        )
+
+    def _multi_frame_resolve(
+        self,
+        emb_list: list[float] | None,
+        features: dict[str, Any],
+        candidates: list[FrameCandidate],
+        chosen_frame: np.ndarray,
+        camera_id: int,
+        track_id: int,
+        session_id: int | None,
+    ) -> tuple[int | None, str, str, float, str, list[float] | None]:
+        """Resolve using primary frame first, then aggregate extra buffered frames if uncertain."""
+        pid, label, verif, sim, prev = self._resolve_identity(
+            emb_list=emb_list,
+            features=features,
+            camera_id=camera_id,
+            track_id=track_id,
+            session_id=session_id,
+        )
+        if verif != "UNKNOWN / PENDING VERIFICATION" or emb_list is None or len(candidates) <= 1:
+            return pid, label, verif, sim, prev, emb_list
+
+        embs = [np.asarray(emb_list, dtype=np.float32)]
+        extras = [c for c in candidates if c.frame is not chosen_frame][-2:]
+        for cand in extras:
+            _, _, ex_emb = self._extract_features_and_embedding(cand.frame, cand.bbox)
+            if ex_emb is not None:
+                embs.append(np.asarray(ex_emb, dtype=np.float32))
+        if len(embs) <= 1:
+            return pid, label, verif, sim, prev, emb_list
+
+        mean_emb = np.mean(np.stack(embs, axis=0), axis=0)
+        norm = float(np.linalg.norm(mean_emb))
+        if norm < 1e-8:
+            return pid, label, verif, sim, prev, emb_list
+        fused = [float(x) for x in (mean_emb / norm).tolist()]
+        pid2, label2, verif2, sim2, prev2 = self._resolve_identity(
+            emb_list=fused,
+            features=features,
+            camera_id=camera_id,
+            track_id=track_id,
+            session_id=session_id,
+        )
+        return pid2, label2, verif2, sim2, prev2, fused
+
+    def record_uncertain_crossing(
+        self,
+        camera_id: int,
+        camera_name: str,
+        track_id: int,
+        timestamp: datetime,
+        reason: str = "",
+    ) -> None:
+        """Record an unconfirmed / partial movement transition as PENDING_VERIFICATION."""
+        with self._lock:
+            mapped = self._track_person_map.get((camera_id, int(track_id)))
+            dst = self._detect_states.get((camera_id, int(track_id)))
+            if dst is not None:
+                dst.last_activity_status = ActivityStatus.PENDING_VERIFICATION.value
+        pid = mapped[0] if mapped else None
+        label = mapped[1] if mapped else "UNKNOWN / IDENTITY PENDING"
+        msg = format_activity_message(label, ActivityStatus.PENDING_VERIFICATION.value, camera_id)
+        if reason:
+            msg = f"{msg} ({reason})"
+        self.person_db.record_activity(
+            person_id=pid,
+            person_label=label,
+            camera_id=camera_id,
+            camera_name=camera_name or f"Camera {camera_id}",
+            track_id=int(track_id),
+            timestamp=timestamp,
+            location_status=LocationStatus.UNKNOWN.value,
+            activity_status=ActivityStatus.PENDING_VERIFICATION.value,
+            description=msg,
+            update_location=False,
+        )
+
+    def compare_observations(self, obs_id_a: int, obs_id_b: int) -> dict[str, Any] | None:
+        """Compare two persisted person_observations snapshots with configured Re-ID thresholds."""
+        return self.person_db.compare_observations_by_id(
+            observation_id_a=obs_id_a,
+            observation_id_b=obs_id_b,
+            match_threshold=float(self.ai_config.reid_match_threshold),
+            uncertain_threshold=float(self.ai_config.reid_uncertain_threshold),
+        )
+
+    def _apply_retry_upgrade(
+        self,
+        key: tuple[int, int],
+        pending: _PendingRetry,
+        frame_bgr: np.ndarray,
+        meta: tuple[tuple[float, float, float, float], float, list[tuple[float, float, float]] | None],
+        assessment: SnapshotQualityAssessment,
+        now_dt: datetime,
+    ) -> None:
+        bbox, _, _ = meta
+        seg, features, emb_list = self._extract_features_and_embedding(frame_bgr, bbox)
+        iso_to_save = seg.isolated_rgba if seg.isolated_rgba is not None else seg.isolated_crop_bgr
+        assets = self.snapshot_manager.save_identity_assets(
+            event_id=pending.event_id,
+            timestamp=now_dt,
+            isolated_image=iso_to_save,
+            mask_crop=seg.mask_crop,
+            best_frame=frame_bgr,
+            suffix="_retry",
+        )
+        new_snap = assets["best_snapshot_path"] or ""
+
+        pid = pending.permanent_person_id
+        label = pending.person_label
+        sim: float | None = None
+        verif_status: str | None = None
+        updated_status = pending.updated_vault_status
+
+        # If previously unknown/uncertain due to blur, re-attempt identity resolution with sharp frame
+        if pid is None and emb_list is not None:
+            resolved_pid, resolved_label, resolved_status, resolved_sim, prev_status = self._resolve_identity(
+                emb_list=emb_list,
+                features=features,
+                camera_id=pending.camera_id,
+                track_id=pending.track_id,
+                session_id=pending.session_id,
+            )
+            is_entry = pending.event_type == EventType.VAULT_ENTRY
+            is_exit = pending.event_type == EventType.VAULT_EXIT
+            next_status = "INSIDE" if is_entry else ("OUTSIDE" if is_exit else prev_status)
+            if resolved_status == "NEW_PERSON_REGISTERED":
+                created = self.person_db.register_new_person(
+                    timestamp=now_dt,
+                    vault_status=next_status,
+                    quality_score=assessment.quality_score,
+                    original_snapshot_path=new_snap,
+                    best_snapshot_path=new_snap,
+                    mask_path=assets["mask_path"],
+                    isolated_image_path=assets["isolated_image_path"],
+                    embedding=emb_list,
+                    appearance_features=features,
+                    is_vault_entry=is_entry,
+                    is_vault_exit=is_exit,
+                )
+                pid = int(created["person_id"])
+                label = str(created["person_label"])
+                sim = 1.0
+                verif_status = "NEW_PERSON_REGISTERED"
+                updated_status = next_status
+            elif resolved_status == "MATCHED_EXISTING" and resolved_pid is not None:
+                pid = resolved_pid
+                label = resolved_label
+                sim = resolved_sim
+                verif_status = "MATCHED_EXISTING"
+                updated_status = next_status
+                self.person_db.update_person_observation(
+                    person_id=pid,
+                    timestamp=now_dt,
+                    updated_vault_status=next_status,
+                    similarity=resolved_sim,
+                    quality_score=assessment.quality_score,
+                    snapshot_path=new_snap,
+                    mask_path=assets["mask_path"],
+                    isolated_image_path=assets["isolated_image_path"],
+                    embedding=emb_list,
+                    appearance_features=features,
+                    is_vault_entry=is_entry,
+                    is_vault_exit=is_exit,
+                )
+        elif pid is not None:
+            self.person_db.update_person_observation(
+                person_id=pid,
+                timestamp=now_dt,
+                updated_vault_status=updated_status,
+                similarity=1.0,
+                quality_score=assessment.quality_score,
+                snapshot_path=new_snap,
+                mask_path=assets["mask_path"],
+                isolated_image_path=assets["isolated_image_path"],
+                embedding=emb_list,
+                appearance_features=features,
+            )
+
+        if pid is not None:
+            with self._lock:
+                self._track_person_map[(pending.camera_id, pending.track_id)] = (
+                    pid,
+                    label,
+                    round(float(sim if sim is not None else 1.0), 4),
+                    time.monotonic(),
+                )
+                if pending.session_id is not None:
+                    self._session_person_map[pending.session_id] = (pid, label)
+
+        self.person_db.upgrade_report_media(
+            event_id=pending.event_id,
+            snapshot_path=new_snap,
+            mask_path=assets["mask_path"],
+            isolated_image_path=assets["isolated_image_path"],
+            segmentation_status=seg.status,
+            quality_score=assessment.quality_score,
+            quality_warning=assessment.warning,
+            appearance_summary=str(features.get("summary", "")),
+            appearance_features=features,
+            permanent_person_id=pid,
+            person_label=label,
+            similarity=sim,
+            verification_status=verif_status,
+            updated_vault_status=updated_status,
+        )
+
+        with self._lock:
+            curr = self._pending_retries.get(key)
+            if curr is not None and curr.event_id == pending.event_id:
+                curr.best_quality = assessment.quality_score
+                curr.was_blurry = assessment.is_blurry
+                curr.permanent_person_id = pid
+                curr.person_label = label
+                curr.updated_vault_status = updated_status
+                if not assessment.is_blurry and assessment.is_full_body:
+                    self._pending_retries.pop(key, None)
+
+    def register_detected_person(
+        self,
+        camera_id: int,
+        camera_name: str,
+        track_id: int,
+        bbox: tuple[float, float, float, float] | None,
+        frame_bgr: np.ndarray | None,
+        timestamp: datetime,
+        confidence: float = 1.0,
+        crossing_state: CrossingState = CrossingState.INSIDE,
+        session: SessionOut | None = None,
+        run_id: int | None = None,
+    ) -> ReIDOutcome | None:
+        """Immediately capture a detection snapshot, store in Person DB, and bind to session/track."""
+        if frame_bgr is None or bbox is None:
+            return None
+        person = TrackedPerson(
+            camera_id=camera_id,
+            track_id=track_id,
+            bbox=tuple(bbox),
+            confidence=confidence,
+            crossing_state=crossing_state,
+        )
+        return self._process_detection_and_recheck(
+            camera_id=camera_id,
+            camera_name=camera_name,
+            person=person,
+            frame_bgr=frame_bgr,
+            now_dt=timestamp,
+            now_m=time.monotonic(),
+            is_recheck=False,
+            session=session,
+            run_id=run_id,
+            force_capture=True,
+        )
+
+    def _process_detection_and_recheck(
+        self,
+        camera_id: int,
+        camera_name: str,
+        person: TrackedPerson,
+        frame_bgr: np.ndarray,
+        now_dt: datetime,
+        now_m: float,
+        is_recheck: bool = False,
+        session: SessionOut | None = None,
+        run_id: int | None = None,
+        force_capture: bool = False,
+    ) -> ReIDOutcome | None:
+        """Capture detection snapshot, segment & extract OSNet/appearance, store or recheck in Person DB."""
+        h, w = frame_bgr.shape[:2]
+        x1 = max(0, min(w - 1, int(round(person.bbox[0]))))
+        y1 = max(0, min(h - 1, int(round(person.bbox[1]))))
+        x2 = max(x1 + 1, min(w, int(round(person.bbox[2]))))
+        y2 = max(y1 + 1, min(h, int(round(person.bbox[3]))))
+        raw_crop = frame_bgr[y1:y2, x1:x2]
+        if raw_crop.size == 0 or float(raw_crop.std()) < 4.0:
+            return None
+
+        assessment = evaluate_snapshot_quality(
+            frame_bgr,
+            person.bbox,
+            confidence=person.confidence,
+            min_blur_variance=self.snapshot_config.min_blur_variance,
+            keypoints=person.keypoints,
+        )
+        min_det_frames = max(1, int(getattr(self.ai_config, "detect_snap_min_frames", 4)))
+        with self._lock:
+            dst = self._detect_states.get((camera_id, int(person.track_id)))
+            frames_seen = dst.frames_seen if dst is not None else min_det_frames
+        if not force_capture and not is_recheck and assessment.is_blurry and frames_seen < (min_det_frames + 2):
+            return None
+
+        seg, features, emb_list = self._extract_features_and_embedding(frame_bgr, person.bbox)
+        if emb_list is None:
+            return None
+
+        session_id = session.id if session is not None else None
+        candidates = self._collect_track_candidates(
+            camera_id=camera_id,
+            track_id=int(person.track_id),
+            fallback_frame=frame_bgr,
+            fallback_bbox=person.bbox,
+            fallback_conf=person.confidence,
+            fallback_ts=now_dt,
+            fallback_kps=person.keypoints,
+        )
+        pid, label, verif_status, sim, prev_status, emb_list = self._multi_frame_resolve(
+            emb_list=emb_list,
+            features=features,
+            candidates=candidates,
+            chosen_frame=frame_bgr,
+            camera_id=camera_id,
+            track_id=int(person.track_id),
+            session_id=session_id,
+        )
+
+        # Avoid premature UNKNOWN report during first couple stabilization frames
+        if (
+            not force_capture
+            and not is_recheck
+            and verif_status.startswith("UNKNOWN")
+            and frames_seen < (min_det_frames + 2)
+        ):
+            return None
+
+        ts_slug = now_dt.strftime("%H%M%S_%f")[:-3]
+        iso_to_save = seg.isolated_rgba if seg.isolated_rgba is not None else seg.isolated_crop_bgr
+        assets = self.snapshot_manager.save_identity_assets(
+            event_id=0,
+            timestamp=now_dt,
+            isolated_image=iso_to_save,
+            mask_crop=seg.mask_crop,
+            best_frame=frame_bgr,
+            prefix=f"det_c{camera_id}_t{person.track_id}_{ts_slug}",
+        )
+        det_snap_path = assets["best_snapshot_path"]
+        default_status = "INSIDE" if (session is not None or (camera_id == 2 and person.crossing_state == CrossingState.INSIDE)) else "OUTSIDE"
+        updated_status = default_status
+
+        if verif_status == "NEW_PERSON_REGISTERED":
+            created = self.person_db.register_new_person(
+                timestamp=now_dt,
+                vault_status=default_status,
+                quality_score=assessment.quality_score,
+                original_snapshot_path=det_snap_path,
+                best_snapshot_path=det_snap_path,
+                mask_path=assets["mask_path"],
+                isolated_image_path=assets["isolated_image_path"],
+                embedding=emb_list,
+                appearance_features=features,
+                is_vault_entry=False,
+                is_vault_exit=False,
+            )
+            pid = int(created["person_id"])
+            label = str(created["person_label"])
+            sim = 1.0
+            prev_status = default_status
+            updated_status = default_status
+        elif verif_status == "MATCHED_EXISTING" and pid is not None:
+            updated_status = "INSIDE" if session is not None else (prev_status or default_status)
+            emb_to_store = None if (is_recheck and sim >= 0.96) else emb_list
+            self.person_db.update_person_observation(
+                person_id=pid,
+                timestamp=now_dt,
+                updated_vault_status=updated_status,
+                similarity=sim,
+                quality_score=assessment.quality_score,
+                snapshot_path=det_snap_path,
+                mask_path=assets["mask_path"],
+                isolated_image_path=assets["isolated_image_path"],
+                embedding=emb_to_store,
+                appearance_features=features,
+                is_vault_entry=False,
+                is_vault_exit=False,
+            )
+        else:
+            updated_status = "PENDING VERIFICATION"
+
+        resolved_after_unknown = False
+        with self._lock:
+            dkey = (camera_id, int(person.track_id))
+            dst = self._detect_states.get(dkey)
+            if dst is None:
+                dst = _DetectTrackState(frames_seen=frames_seen, last_seen_mono=now_m)
+                self._detect_states[dkey] = dst
+            prev_verif = dst.last_verification
+            dst.initial_snapped = True
+            dst.last_recheck_mono = now_m
+            dst.last_similarity = float(sim)
+            dst.last_verification = verif_status
+            if det_snap_path:
+                dst.last_snapshot_path = det_snap_path
+            resolved_after_unknown = bool(
+                prev_verif.startswith("UNKNOWN") and pid is not None and verif_status == "MATCHED_EXISTING"
+            )
+            if pid is not None:
+                self._track_person_map[dkey] = (pid, label, round(float(sim), 4), now_m)
+                if session_id is not None:
+                    self._session_person_map[session_id] = (pid, label)
+            should_log_report = (not dst.report_logged) or resolved_after_unknown
+            if should_log_report:
+                dst.report_logged = True
+
+        self.person_db.record_observation(
+            person_id=pid,
+            camera_id=camera_id,
+            camera_name=camera_name,
+            track_id=int(person.track_id),
+            timestamp=now_dt,
+            original_snapshot=det_snap_path,
+            segmented_image=assets["isolated_image_path"],
+            segmentation_mask=assets["mask_path"],
+            bbox=person.bbox,
+            embedding=emb_list,
+            appearance_attributes=features,
+            quality_score=assessment.quality_score,
+            similarity_score=sim,
+            verification_status=verif_status,
+        )
+
+        report = None
+        if should_log_report:
+            report = self.person_db.create_identity_report(
+                event_id=0,
+                run_id=run_id,
+                timestamp=now_dt,
+                camera_id=camera_id,
+                camera_name=camera_name,
+                event_type="PERSON DETECTED",
+                permanent_person_id=pid,
+                person_label=label,
+                track_id=int(person.track_id),
+                snapshot_path=det_snap_path,
+                mask_path=assets["mask_path"],
+                isolated_image_path=assets["isolated_image_path"],
+                segmentation_status=seg.status,
+                appearance_similarity=sim,
+                identity_verification_status=verif_status,
+                previous_vault_status=prev_status,
+                updated_vault_status=updated_status,
+                quality_score=assessment.quality_score,
+                quality_warning=assessment.warning,
+                appearance_summary=str(features.get("summary", "")),
+                appearance_features=features,
+            )
+
+        return ReIDOutcome(
+            permanent_person_id=pid,
+            person_label=label,
+            verification_status=verif_status,
+            similarity=sim,
+            previous_vault_status=prev_status,
+            updated_vault_status=updated_status,
+            segmentation_status=seg.status,
+            snapshot_path=det_snap_path,
+            mask_path=assets["mask_path"],
+            isolated_image_path=assets["isolated_image_path"],
+            quality_score=assessment.quality_score,
+            quality_warning=assessment.warning,
+            appearance_features=features,
+            report=report,
+        )
