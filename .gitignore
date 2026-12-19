@@ -1,0 +1,25 @@
+# Python / Virtual Environment / Caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local runtime data, encryption keys, databases, snapshots & logs
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.key
+*.key
+
+# IDE / OS / temporary files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.tmp
+*.bak

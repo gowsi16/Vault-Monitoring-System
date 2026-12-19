@@ -1,0 +1,437 @@
+"""Shared data models and enums for the Dual-Camera Vault Monitoring System."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+class CameraRole(str, Enum):
+    OUTSIDE_ROOM = "OUTSIDE_ROOM"
+    VAULT_ROOM = "VAULT_ROOM"
+
+
+class ConnectionStatus(str, Enum):
+    DISCONNECTED = "DISCONNECTED"
+    CONNECTING = "CONNECTING"
+    CONNECTED = "CONNECTED"
+    RECONNECTING = "RECONNECTING"
+    ERROR = "ERROR"
+    UNCONFIGURED = "UNCONFIGURED"
+
+
+class CrossingState(str, Enum):
+    OUTSIDE = "OUTSIDE"
+    APPROACHING_ENTRY = "APPROACHING_ENTRY"
+    ENTERING_DOORWAY = "ENTERING_DOORWAY"
+    INSIDE = "INSIDE"
+    APPROACHING_EXIT = "APPROACHING_EXIT"
+    EXITING_DOORWAY = "EXITING_DOORWAY"
+    EXIT_CONFIRMED = "EXIT_CONFIRMED"
+    # Legacy aliases preserved for backward compatibility
+    IDLE = "IDLE"
+    APPROACHING = "APPROACHING"
+    ENTERING_POLYGON = "ENTERING_POLYGON"
+    FULL_BODY_INSIDE = "FULL_BODY_INSIDE"
+    CROSSING_COMPLETED = "CROSSING_COMPLETED"
+    EVENT_REGISTERED = "EVENT_REGISTERED"
+    INSIDE_ZONE = "INSIDE_ZONE"
+    EXIT_APPROACHING = "EXIT_APPROACHING"
+    EXIT_ENTERING_POLYGON = "EXIT_ENTERING_POLYGON"
+    EXIT_FULL_BODY_INSIDE = "EXIT_FULL_BODY_INSIDE"
+    EXIT_CROSSING_COMPLETED = "EXIT_CROSSING_COMPLETED"
+    EXIT_EVENT_REGISTERED = "EXIT_EVENT_REGISTERED"
+    UNCERTAIN = "UNCERTAIN"
+
+
+class CrossingDirection(str, Enum):
+    TOWARDS_VAULT = "TOWARDS_VAULT"
+    AWAY_FROM_VAULT = "AWAY_FROM_VAULT"
+    ENTRY = "ENTRY"
+    EXIT = "EXIT"
+    UNKNOWN = "UNKNOWN"
+
+
+class EventType(str, Enum):
+    OUTSIDE_ARRIVAL = "OUTSIDE ARRIVAL"
+    OUTSIDE_ENTRY = "OUTSIDE ENTRY"
+    VAULT_ENTRY = "VAULT ENTRY"
+    VAULT_EXIT = "VAULT EXIT"
+    # Legacy values kept for backward compatibility
+    ENTRY_ATTEMPT = "ENTRY_ATTEMPT"
+    OUTSIDE_EXIT = "OUTSIDE_EXIT"
+    UNCERTAIN_CROSSING = "UNCERTAIN_CROSSING"
+
+
+class EventStatus(str, Enum):
+    CONFIRMED = "CONFIRMED"
+    UNCERTAIN = "UNCERTAIN"
+    WARNING = "WARNING"
+    NEEDS_RECONCILIATION = "NEEDS_RECONCILIATION"
+
+
+class SessionStatus(str, Enum):
+    INSIDE = "INSIDE"
+    EXITED = "EXITED"
+    INCOMPLETE = "INCOMPLETE"
+    FLAGGED = "FLAGGED"
+    RECONCILED = "RECONCILED"
+
+
+class RFIDVerificationStatus(str, Enum):
+    VERIFIED = "VERIFIED"
+    MISSING_RFID = "MISSING_RFID"
+    MISMATCH = "MISMATCH"
+    UNAUTHORIZED = "UNAUTHORIZED"
+    PENDING = "PENDING"
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+
+
+class AlertSeverity(str, Enum):
+    INFO = "INFO"
+    WARNING = "WARNING"
+    CRITICAL = "CRITICAL"
+    UNCERTAIN = "UNCERTAIN"
+
+
+class AlertCategory(str, Enum):
+    CAMERA_DISCONNECTED = "CAMERA_DISCONNECTED"
+    CAMERA_RECONNECTED = "CAMERA_RECONNECTED"
+    OUTSIDE_ARRIVAL = "OUTSIDE_ARRIVAL"
+    OUTSIDE_ENTRY = "OUTSIDE_ENTRY"
+    OUTSIDE_EXIT = "OUTSIDE_EXIT"
+    VAULT_ENTRY = "VAULT_ENTRY"
+    VAULT_EXIT = "VAULT_EXIT"
+    INCOMPLETE_SESSION = "INCOMPLETE_SESSION"
+    TRACKING_INTERRUPTION = "TRACKING_INTERRUPTION"
+    PROCESSING_FAILURE = "PROCESSING_FAILURE"
+    EXTENDED_STAY = "EXTENDED_STAY"
+    MULTIPLE_ENTRY = "MULTIPLE_ENTRY"
+    # Legacy RFID / full-body alert categories kept for compatibility
+    MISSING_RFID = "MISSING_RFID"
+    RFID_MISMATCH = "RFID_MISMATCH"
+    UNCERTAIN_CROSSING = "UNCERTAIN_CROSSING"
+    UNAUTHORIZED_ACCESS = "UNAUTHORIZED_ACCESS"
+    OCCUPANCY_MISMATCH = "OCCUPANCY_MISMATCH"
+
+
+# ---------- Runtime Pipeline Dataclasses ----------
+
+
+@dataclass
+class BodyVisibilityResult:
+    is_full_body: bool
+    has_head: bool
+    has_torso: bool
+    has_legs_feet: bool
+    clipped_edges: list[str] = field(default_factory=list)
+    occluded: bool = False
+    body_span_ratio: float = 0.0
+    reason: str = "ok"
+
+
+@dataclass
+class PersonDetection:
+    bbox: tuple[float, float, float, float]  # x1, y1, x2, y2 in frame pixels
+    confidence: float
+    class_id: int = 0
+    keypoints: list[tuple[float, float, float]] | None = None
+
+
+@dataclass
+class TrackedPerson:
+    camera_id: int
+    track_id: int
+    bbox: tuple[float, float, float, float]  # x1, y1, x2, y2 in pixels
+    confidence: float
+    keypoints: list[tuple[float, float, float]] | None = None
+    visibility: BodyVisibilityResult | None = None
+    crossing_state: CrossingState = CrossingState.IDLE
+    crossing_direction: CrossingDirection = CrossingDirection.UNKNOWN
+    inside_polygon_ratio: float = 0.0
+    foot_point: tuple[float, float] = (0.0, 0.0)
+    room_visible: bool | None = None
+    center_point: tuple[float, float] = (0.0, 0.0)
+    head_point: tuple[float, float] = (0.0, 0.0)
+    timestamp: datetime = field(default_factory=datetime.utcnow)
+
+
+@dataclass
+class CrossingResult:
+    camera_id: int
+    track_id: int
+    event_type: EventType
+    event_status: EventStatus
+    direction: CrossingDirection
+    confidence: float
+    full_body_validated: bool
+    validation_reason: str
+    state: CrossingState
+    timestamp: datetime
+    bbox: tuple[float, float, float, float]
+    keypoints: list[tuple[float, float, float]] | None = None
+    frame_snapshot: Any = None  # Original raw BGR numpy frame
+    run_id: int | None = None
+    snapshot_time: datetime | None = None
+
+
+# ---------- API / Persistence Pydantic Models ----------
+
+
+class CameraConfigIn(BaseModel):
+    id: int = Field(..., ge=1, le=2)
+    name: str = Field(..., min_length=1, max_length=100)
+    role: CameraRole
+    ip_address: str = ""
+    rtsp_url: str = ""
+    username: str = ""
+    password: str = ""
+    keep_existing_password: bool = True
+    resolution_width: int = Field(1280, ge=160, le=7680)
+    resolution_height: int = Field(720, ge=120, le=4320)
+    fps: int = Field(15, ge=1, le=120)
+    connection_timeout_sec: float = Field(5.0, ge=1.0, le=60.0)
+    enabled: bool = True
+
+
+class CameraConfigOut(BaseModel):
+    id: int
+    name: str
+    role: CameraRole
+    ip_address: str
+    rtsp_url_masked: str
+    username: str
+    has_password: bool
+    resolution_width: int
+    resolution_height: int
+    fps: int
+    connection_timeout_sec: float
+    enabled: bool
+    connection_status: ConnectionStatus = ConnectionStatus.UNCONFIGURED
+    actual_fps: float = 0.0
+    frame_width: int = 0
+    frame_height: int = 0
+    last_error: str = ""
+    last_frame_at: datetime | None = None
+
+
+class RTSPTestRequest(BaseModel):
+    ip_address: str = ""
+    rtsp_url: str = ""
+    username: str = ""
+    password: str = ""
+    connection_timeout_sec: float = Field(5.0, ge=1.0, le=60.0)
+
+
+class RTSPTestResponse(BaseModel):
+    success: bool
+    message: str
+    frame_width: int = 0
+    frame_height: int = 0
+    fps: float = 0.0
+    latency_ms: float = 0.0
+
+
+class PolygonPoint(BaseModel):
+    x: float = Field(..., ge=0.0, le=1.0)
+    y: float = Field(..., ge=0.0, le=1.0)
+
+
+class VirtualLineSchema(BaseModel):
+    name: str = "ENTRY_LINE"  # ENTRY_LINE or EXIT_LINE
+    x1: float = Field(..., ge=0.0, le=1.0)
+    y1: float = Field(..., ge=0.0, le=1.0)
+    x2: float = Field(..., ge=0.0, le=1.0)
+    y2: float = Field(..., ge=0.0, le=1.0)
+    direction_dx: float = 0.0
+    direction_dy: float = 1.0
+    enabled: bool = True
+
+
+class PolygonROISchema(BaseModel):
+    camera_id: int = Field(..., ge=1, le=2)
+    points: list[PolygonPoint] = Field(default_factory=list)
+    entry_direction_dx: float = 0.0
+    entry_direction_dy: float = 1.0
+    locked: bool = False
+    reference_width: int = 1280
+    reference_height: int = 720
+    updated_at: datetime | None = None
+
+
+class Camera2LinesSchema(BaseModel):
+    camera_id: int = 2
+    entry_line: VirtualLineSchema | None = None
+    exit_line: VirtualLineSchema | None = None
+    outer_line: VirtualLineSchema | None = None
+    inner_line: VirtualLineSchema | None = None
+    locked: bool = False
+    reference_width: int = 1280
+    reference_height: int = 720
+    updated_at: datetime | None = None
+
+
+class ROIConfigSchema(BaseModel):
+    camera_id: int = Field(..., ge=1, le=2)
+    roi_type: str = "COMBINED"
+    polygon_points: list[PolygonPoint] = Field(default_factory=list)  # Doorway polygon
+    inside_region: list[PolygonPoint] = Field(default_factory=list)
+    outside_region: list[PolygonPoint] = Field(default_factory=list)
+    entry_line: VirtualLineSchema | None = None
+    exit_line: VirtualLineSchema | None = None
+    outer_line: VirtualLineSchema | None = None
+    inner_line: VirtualLineSchema | None = None
+    entry_direction_dx: float = 0.0
+    entry_direction_dy: float = 1.0
+    locked: bool = False
+    reference_width: int = 1280
+    reference_height: int = 720
+    updated_at: datetime | None = None
+
+
+class RFIDScanIn(BaseModel):
+    tag_id: str = Field(..., min_length=1, max_length=128)
+    reader_id: str = "VAULT_DOOR_READER"
+    direction: str = "ENTRY"
+    timestamp: datetime | None = None
+    raw_payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class RFIDCardIn(BaseModel):
+    tag_id: str = Field(..., min_length=1, max_length=128)
+    employee_id: str = Field(..., min_length=1, max_length=64)
+    employee_name: str = Field(..., min_length=1, max_length=128)
+    department: str = ""
+    authorized: bool = True
+
+
+class AlertOut(BaseModel):
+    id: int
+    timestamp: datetime
+    camera_id: int | None
+    category: AlertCategory
+    severity: AlertSeverity
+    title: str
+    message: str
+    event_id: int | None = None
+    session_id: int | None = None
+    track_id: int | None = None
+    rfid_tag_id: str | None = None
+    acknowledged: bool = False
+    run_id: int | None = None
+
+
+class EventOut(BaseModel):
+    id: int
+    camera_id: int
+    camera_name: str
+    track_id: int
+    event_type: EventType
+    event_status: EventStatus
+    event_date: str = ""
+    timestamp: datetime
+    rfid_tag_id: str | None = None
+    rfid_verification_status: RFIDVerificationStatus = RFIDVerificationStatus.NOT_APPLICABLE
+    snapshot_id: int | None = None
+    snapshot_path: str | None = None
+    detection_confidence: float
+    full_body_validated: bool = True
+    validation_notes: str = ""
+    session_id: int | None = None
+    run_id: int | None = None
+
+
+class SnapshotOut(BaseModel):
+    id: int
+    event_id: int | None = None
+    session_id: int | None = None
+    camera_id: int
+    camera_name: str
+    track_id: int
+    event_type: EventType
+    event_date: str
+    timestamp: datetime
+    file_path: str
+    confidence: float = 0.0
+    run_id: int | None = None
+
+
+class SessionOut(BaseModel):
+    id: int
+    camera_id: int
+    track_id: int
+    outside_arrival_time: datetime | None = None
+    outside_snapshot_path: str | None = None
+    entry_time: datetime
+    exit_time: datetime | None = None
+    duration_seconds: float = 0.0
+    status: str  # INSIDE, EXITED, INCOMPLETE, FLAGGED, RECONCILED
+    entry_event_id: int | None = None
+    exit_event_id: int | None = None
+    entry_snapshot_path: str | None = None
+    exit_snapshot_path: str | None = None
+    notes: str = ""
+    rfid_tag_id: str | None = None
+    employee_name: str | None = None
+    rfid_verification_status: RFIDVerificationStatus = RFIDVerificationStatus.NOT_APPLICABLE
+    run_id: int | None = None
+
+
+class MonitoringRunOut(BaseModel):
+    id: int
+    name: str
+    started_at: datetime
+    stopped_at: datetime | None = None
+    duration_seconds: float = 0.0
+    status: str = "RUNNING"  # RUNNING | STOPPED
+    outside_arrivals_count: int = 0
+    outside_entries_count: int = 0
+    outside_exits_count: int = 0
+    vault_entries_count: int = 0
+    vault_exits_count: int = 0
+    inside_count: int = 0
+    notes: str = ""
+
+
+class SettingsUpdate(BaseModel):
+    detection_model: str | None = None
+    pose_model: str | None = None
+    tracker_type: str | None = None
+    track_buffer: int | None = Field(None, ge=5, le=300)
+    device: str | None = None
+    detection_confidence: float | None = Field(None, ge=0.1, le=0.95)
+    keypoint_confidence: float | None = Field(None, ge=0.05, le=0.95)
+    inference_fps: float | None = Field(None, ge=1.0, le=60.0)
+    use_pose_for_full_body: bool | None = None
+    outside_arrival_overlap_ratio: float | None = Field(None, ge=0.1, le=1.0)
+    outside_min_frames: int | None = Field(None, ge=1, le=30)
+    outside_retrigger_exit_frames: int | None = Field(None, ge=1, le=30)
+    line_deadband_px: float | None = Field(None, ge=2.0, le=80.0)
+    duplicate_prevention_seconds: float | None = Field(None, ge=0.5, le=60.0)
+    min_inside_frames: int | None = Field(None, ge=1, le=30)
+    min_exit_frames: int | None = Field(None, ge=1, le=30)
+    min_inside_area_ratio: float | None = Field(None, ge=0.5, le=1.0)
+    crossing_cooldown_sec: float | None = Field(None, ge=0.5, le=30.0)
+    extended_stay_seconds: int | None = Field(None, ge=10, le=86400)
+    rfid_match_window_seconds: int | None = Field(None, ge=2, le=300)
+    tracking_interruption_seconds: float | None = Field(None, ge=0.5, le=120.0)
+    multi_person_window_seconds: float | None = Field(None, ge=0.5, le=30.0)
+    camera_disconnect_grace_seconds: float | None = Field(None, ge=1.0, le=60.0)
+    alerts_enabled: bool | None = None
+    alert_on_outside_arrival: bool | None = None
+    alert_on_vault_entry: bool | None = None
+    alert_on_vault_exit: bool | None = None
+    alert_on_camera_events: bool | None = None
+    alert_on_incomplete_session: bool | None = None
+    capture_outside_arrival: bool | None = None
+    capture_vault_entry: bool | None = None
+    capture_vault_exit: bool | None = None
+    snapshot_storage_dir: str | None = None
+    show_ai_overlays_default: bool | None = None
+    ui_video_refresh_ms: int | None = Field(None, ge=15, le=500)
+    ui_data_refresh_ms: int | None = Field(None, ge=150, le=5000)
+    rfid_mode: str | None = None
