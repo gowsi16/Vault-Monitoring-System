@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QCursor, QResizeEvent, QShowEvent
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -51,33 +51,15 @@ class VaultMainWindow(QMainWindow):
 
     def _build_ui(self) -> None:
         central = QWidget()
-        central.setMouseTracking(True)
         self.setCentralWidget(central)
         main_row = QHBoxLayout(central)
         main_row.setContentsMargins(0, 0, 0, 0)
         main_row.setSpacing(0)
 
-        # Slim Left-Edge Hover Trigger Rail (sidebar stays hidden until cursor hovers left edge)
-        self.sidebar_rail = QFrame()
-        self.sidebar_rail.setObjectName("Sidebar")
-        self.sidebar_rail.setFixedWidth(12)
-        self.sidebar_rail.setMouseTracking(True)
-        self.sidebar_rail.setToolTip("Hover left edge to open navigation menu")
-        rail_lay = QVBoxLayout(self.sidebar_rail)
-        rail_lay.setContentsMargins(0, 0, 0, 0)
-        rail_lbl = QLabel("›")
-        rail_lbl.setAlignment(Qt.AlignCenter)
-        rail_lbl.setStyleSheet("color: #58a6ff; font-weight: 700; font-size: 12px; border: none;")
-        rail_lay.addStretch()
-        rail_lay.addWidget(rail_lbl)
-        rail_lay.addStretch()
-        main_row.addWidget(self.sidebar_rail)
-
-        # Auto-Hiding Hover Overlay Sidebar
-        self.sidebar = QFrame(central)
+        # Persistent Sidebar
+        self.sidebar = QFrame()
         self.sidebar.setObjectName("Sidebar")
-        self.sidebar.setFixedWidth(225)
-        self.sidebar.setMouseTracking(True)
+        self.sidebar.setFixedWidth(215)
         sb_lay = QVBoxLayout(self.sidebar)
         sb_lay.setContentsMargins(12, 14, 12, 14)
         sb_lay.setSpacing(6)
@@ -97,6 +79,8 @@ class VaultMainWindow(QMainWindow):
         self.rfid_view = RFIDView(self.coordinator)
         self.reports_view = ReportsView(self.coordinator)
         self.settings_view = SettingsView(self.coordinator)
+        from vault_monitor.ui.views.rules_view import RulesView
+        self.rules_view = RulesView(self.coordinator)
 
         pages = [
             ("Live Dashboard", self.dashboard_view),
@@ -108,6 +92,12 @@ class VaultMainWindow(QMainWindow):
             ("Settings", self.settings_view),
         ]
 
+        self.model_view = None
+        if hasattr(self.coordinator, "model_manager"):
+            from vault_monitor.ui.views.model_view import ModelView
+            self.model_view = ModelView(self.coordinator.model_manager)
+            pages.append(("Model Manager", self.model_view))
+
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
         for idx, (label, widget) in enumerate(pages):
@@ -115,12 +105,16 @@ class VaultMainWindow(QMainWindow):
             btn = QPushButton(label)
             btn.setObjectName("NavButton")
             btn.setCheckable(True)
-            btn.setMouseTracking(True)
             if idx == 0:
                 btn.setChecked(True)
-            btn.clicked.connect(lambda _chk=False, i=idx: self._on_nav_clicked(i))
+            btn.clicked.connect(lambda _chk=False, i=idx: self._switch_page(i))
             self._nav_group.addButton(btn, idx)
             sb_lay.addWidget(btn)
+
+        rule_btn = QPushButton("Rule Engine")
+        rule_btn.setObjectName("NavButton")
+        rule_btn.clicked.connect(self._show_rules)
+        sb_lay.addWidget(rule_btn)
 
         sb_lay.addStretch()
 
@@ -129,81 +123,14 @@ class VaultMainWindow(QMainWindow):
         self.sys_badge.setStyleSheet("color: #8b949e; font-size: 11px; padding: 8px; background: #0d1117; border-radius: 6px;")
         sb_lay.addWidget(self.sys_badge)
 
+        main_row.addWidget(self.sidebar)
         main_row.addWidget(self.stack, 1)
 
-        self._sb_hide_timer = QTimer(self)
-        self._sb_hide_timer.setSingleShot(True)
-        self._sb_hide_timer.setInterval(150)
-        self._sb_hide_timer.timeout.connect(self._check_hide_sidebar)
-
-        self.sidebar.hide()
-        central.installEventFilter(self)
-        self.sidebar_rail.installEventFilter(self)
-        self.sidebar.installEventFilter(self)
-
-    def _on_nav_clicked(self, index: int) -> None:
-        self._switch_page(index)
-        self._hide_sidebar()
-
-    def _show_sidebar(self) -> None:
-        self._sb_hide_timer.stop()
-        c = self.centralWidget()
-        if c is not None:
-            self.sidebar.setGeometry(0, 0, 225, max(100, c.height()))
-        self.sidebar.show()
-        self.sidebar.raise_()
-
-    def _hide_sidebar(self) -> None:
-        self._sb_hide_timer.stop()
-        self.sidebar.hide()
-
-    def _check_hide_sidebar(self) -> None:
-        c = self.centralWidget()
-        if c is None:
-            self.sidebar.hide()
-            return
-        local_pos = c.mapFromGlobal(QCursor.pos())
-        inside_drawer = self.sidebar.isVisible() and self.sidebar.geometry().contains(local_pos)
-        inside_rail = self.sidebar_rail.geometry().contains(local_pos)
-        if not (inside_drawer or inside_rail):
-            self.sidebar.hide()
-
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        rail = getattr(self, "sidebar_rail", None)
-        sidebar = getattr(self, "sidebar", None)
-        if rail is None or sidebar is None:
-            return super().eventFilter(watched, event)
-        if watched is rail:
-            if event.type() in (QEvent.Type.Enter, QEvent.Type.HoverEnter, QEvent.Type.MouseMove):
-                self._show_sidebar()
-            elif event.type() == QEvent.Type.Leave:
-                self._sb_hide_timer.start()
-        elif watched is sidebar:
-            if event.type() in (QEvent.Type.Enter, QEvent.Type.HoverEnter):
-                self._sb_hide_timer.stop()
-            elif event.type() == QEvent.Type.Leave:
-                self._sb_hide_timer.start()
-        elif watched is self.centralWidget():
-            if event.type() == QEvent.Type.MouseMove:
-                pos = event.position() if hasattr(event, "position") else event.pos()
-                if pos.x() <= 14:
-                    self._show_sidebar()
-            elif event.type() == QEvent.Type.Resize and sidebar.isVisible():
-                c = self.centralWidget()
-                if c is not None:
-                    sidebar.setGeometry(0, 0, 225, max(100, c.height()))
-        return super().eventFilter(watched, event)
-
-    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
-        super().showEvent(event)
-        QTimer.singleShot(0, self._hide_sidebar)
-
-    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        c = self.centralWidget()
-        sidebar = getattr(self, "sidebar", None)
-        if c is not None and sidebar is not None and sidebar.isVisible():
-            sidebar.setGeometry(0, 0, 225, max(100, c.height()))
+    def _show_rules(self) -> None:
+        self.rules_view.setWindowTitle("VaultGuard Rule Engine")
+        self.rules_view.setWindowModality(Qt.WindowModality.ApplicationModal)
+        self.rules_view.resize(520, 420)
+        self.rules_view.show()
 
     def _switch_page(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
@@ -227,10 +154,12 @@ class VaultMainWindow(QMainWindow):
 
     def _tick_data(self) -> None:
         s = self.coordinator.get_settings_dict(include_db_stats=False)
-        model_info = "YOLO Ready" if s["model_loaded"] else "Weights Missing"
+        active = getattr(getattr(self.coordinator, "model_manager", None), "active", None)
+        model_info = f"YOLO11n-Seg v{active.version}" if active else ("YOLO Ready" if s["model_loaded"] else "Weights Missing")
+        tracker = "ByteTrack" if active else s["ai"]["tracker_type"]
         self.sys_badge.setText(
             f"Device: {s['active_device']}\n"
-            f"Tracker: {s['ai']['tracker_type']}\n"
+            f"Tracker: {tracker}\n"
             f"AI: {model_info}"
         )
 
@@ -254,5 +183,7 @@ class VaultMainWindow(QMainWindow):
         self._video_timer.stop()
         self._data_timer.stop()
         self.dashboard_view.close_fullscreen()
+        if self.model_view:
+            self.model_view.shutdown()
         self.coordinator.stop()
         super().closeEvent(event)

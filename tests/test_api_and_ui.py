@@ -292,8 +292,38 @@ def test_detector_device_fallback_and_missing_weights(tmp_path) -> None:
     assert detect_compute_device("cpu") == "cpu"
     assert detect_compute_device("cuda:0") in ("cpu", "cuda:0")
 
-    ai_cfg = AIConfig(detection_model=str(tmp_path / "missing_yolo11n.pt"), pose_model=str(tmp_path / "missing_pose.pt"))
+    ai_cfg = AIConfig(detector_backend="yolo", detection_model=str(tmp_path / "missing_yolo11n.pt"), pose_model=str(tmp_path / "missing_pose.pt"))
     det = HumanDetectionEngine(ai_cfg, models_dir=tmp_path)
     assert det.load_models() is False
     assert det.load_error != ""
     assert det.detect(np.zeros((480, 640, 3), dtype=np.uint8)) == []
+
+
+def test_nano_only_loads_selected_model_and_maps_coco_person(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from vault_monitor.ai.detector import HumanDetectionEngine
+    from vault_monitor.config import AIConfig
+
+    class RFDETRNano:
+        def __init__(self, device):
+            self.device = device
+
+        def predict(self, frame, threshold):
+            assert frame[0, 0].tolist() == [3, 2, 1]
+            return SimpleNamespace(xyxy=[[1, 2, 8, 9]] * 3, class_id=[0, 1, 2],
+                                   confidence=[.95, .91, .99])
+
+    class Package(type(sys)):
+        def __getattr__(self, name):
+            if not name.startswith("RFDETR"):
+                raise AttributeError(name)
+            assert name == "RFDETRNano"
+            return RFDETRNano
+
+    monkeypatch.setitem(sys.modules, "rfdetr", Package("rfdetr"))
+    monkeypatch.setenv("RF_HOME", str(tmp_path))
+    det = HumanDetectionEngine(AIConfig(device="cpu"), tmp_path)
+    result = det.detect(np.full((10, 10, 3), [1, 2, 3], dtype=np.uint8))
+    assert det.active_model == "RFDETRNano"
+    assert [(p.class_id, p.confidence) for p in result] == [(0, .91)]

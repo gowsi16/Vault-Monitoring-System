@@ -160,6 +160,8 @@ class PersonSegmentationEngine:
         frame_bgr: np.ndarray,
         target_bbox: tuple[float, float, float, float],
         conf: float = 0.25,
+        *,
+        native_masks: bool = False,
     ) -> SegmentationResult:
         """Segment the target person matching target_bbox; falls back safely to bbox crop if unavailable."""
         if frame_bgr is None or frame_bgr.size == 0:
@@ -171,19 +173,21 @@ class PersonSegmentationEngine:
             return build_isolated_from_mask(frame_bgr, target_bbox, None)
 
         try:
+            # The shared Ultralytics predictor changes its mask and input settings per call.
             with self._lock:
                 model = self._model
                 dev = self._active_device
-            if model is None:
-                return build_isolated_from_mask(frame_bgr, target_bbox, None)
-            results = model.predict(
-                source=frame_bgr,
-                classes=[0],
-                conf=conf,
-                imgsz=640,
-                device=dev,
-                verbose=False,
-            )
+                if model is None:
+                    return build_isolated_from_mask(frame_bgr, target_bbox, None)
+                results = model.predict(
+                    source=frame_bgr,
+                    classes=[0],
+                    conf=conf,
+                    imgsz=640,
+                    device=dev,
+                    retina_masks=native_masks,
+                    verbose=False,
+                )
         except Exception as exc:
             logger.warning("YOLO segmentation inference failed: %s", exc)
             return build_isolated_from_mask(frame_bgr, target_bbox, None)

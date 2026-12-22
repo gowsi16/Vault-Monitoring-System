@@ -12,6 +12,7 @@ from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPen, QP
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from vault_monitor.models.schemas import (
+    ActivityStatus,
     Camera2LinesSchema,
     CrossingState,
     PolygonPoint,
@@ -27,6 +28,13 @@ _SKELETON_EDGES = (
     (5, 11), (6, 12), (11, 12),
     (11, 13), (13, 15), (12, 14), (14, 16),
 )
+
+_DOORWAY_ACTIONS = {
+    ActivityStatus.ENTERING_VAULT.value: "Entering",
+    ActivityStatus.ENTERED_VAULT.value: "Entered",
+    ActivityStatus.EXITING_VAULT.value: "Exiting",
+    ActivityStatus.EXITED_VAULT.value: "Exited",
+}
 
 
 class VideoCanvas(QWidget):
@@ -796,23 +804,7 @@ class VideoCanvas(QWidget):
             br = self._norm_to_widget(x2 / fw, y2 / fh, rect)
             box_rect = QRectF(tl, br)
 
-            if not self._detailed_overlay and not self.interactive:
-                c = QColor("#3fb950")
-                painter.setBrush(Qt.NoBrush)
-                painter.setPen(QPen(c, 2.0))
-                painter.drawRect(box_rect)
-                label = "person"
-                painter.setFont(QFont("Segoe UI", 8, QFont.Bold))
-                metrics = painter.fontMetrics()
-                tw = metrics.horizontalAdvance(label) + 10
-                th = metrics.height() + 4
-                ly = max(rect.top(), tl.y() - th)
-                label_rect = QRectF(tl.x(), ly, tw, th)
-                painter.fillRect(label_rect, QColor(13, 17, 23, 210))
-                painter.setPen(c)
-                painter.drawText(label_rect.adjusted(5, 0, -5, 0), Qt.AlignVCenter, label)
-                continue
-
+            detailed = self._detailed_overlay or self.interactive
             if p.crossing_state in (
                 CrossingState.INSIDE,
                 CrossingState.EVENT_REGISTERED,
@@ -838,14 +830,20 @@ class VideoCanvas(QWidget):
             painter.setPen(QPen(c, 2.0))
             painter.drawRect(box_rect)
 
-            # Bottom-center footpoint marker used for doorway geometry calculations
-            fx, fy = p.foot_point if p.foot_point != (0.0, 0.0) else ((x1 + x2) * 0.5, y2)
-            fpt = self._norm_to_widget(fx / fw, fy / fh, rect)
-            painter.setBrush(c)
-            painter.setPen(QPen(QColor("#ffffff"), 1.5))
-            painter.drawEllipse(fpt, 4.5, 4.5)
+            if p.identity_contours:
+                painter.setPen(QPen(QColor("#79e7ee"), 1.5))
+                for contour in p.identity_contours:
+                    points = [self._norm_to_widget(x / fw, y / fh, rect) for x, y in contour]
+                    painter.drawPolygon(QPolygonF(points))
 
-            if p.keypoints and len(p.keypoints) >= 17:
+            if detailed:
+                fx, fy = p.foot_point if p.foot_point != (0.0, 0.0) else ((x1 + x2) * 0.5, y2)
+                fpt = self._norm_to_widget(fx / fw, fy / fh, rect)
+                painter.setBrush(c)
+                painter.setPen(QPen(QColor("#ffffff"), 1.5))
+                painter.drawEllipse(fpt, 4.5, 4.5)
+
+            if detailed and p.keypoints and len(p.keypoints) >= 17:
                 painter.setPen(QPen(QColor("#79c0ff"), 1.5))
                 for a, b in _SKELETON_EDGES:
                     xa, ya, ca = p.keypoints[a]
@@ -856,13 +854,22 @@ class VideoCanvas(QWidget):
                             self._norm_to_widget(xb / fw, yb / fh, rect),
                         )
 
-            label = f"ID:{p.track_id} | {p.crossing_state.value} ({int(p.confidence * 100)}%)"
-            painter.setFont(QFont("Segoe UI", 8, QFont.Bold))
+            name = p.identity_label or "Unknown"
+            label = f"{name} | T{p.track_id}"
+            if detailed:
+                label += f" | {p.crossing_state.value} ({int(p.confidence * 100)}%)"
+            elif p.activity_status in _DOORWAY_ACTIONS:
+                label += f" | {_DOORWAY_ACTIONS[p.activity_status]}"
+            if p.identity_score is not None and not name.startswith("Unknown"):
+                label += f" | Sim {p.identity_score:.2f}"
+            painter.setFont(QFont("Segoe UI", 9, QFont.Bold))
             metrics = painter.fontMetrics()
+            label = metrics.elidedText(label, Qt.ElideRight, max(0, int(rect.width()) - 10))
             tw = metrics.horizontalAdvance(label) + 10
             th = metrics.height() + 4
             ly = max(rect.top(), tl.y() - th)
-            label_rect = QRectF(tl.x(), ly, tw, th)
+            lx = max(rect.left(), min(tl.x(), rect.right() - tw))
+            label_rect = QRectF(lx, ly, tw, th)
             painter.fillRect(label_rect, QColor(13, 17, 23, 210))
             painter.setPen(c)
             painter.drawText(label_rect.adjusted(5, 0, -5, 0), Qt.AlignVCenter, label)

@@ -1,0 +1,4 @@
+activation: 0.45
+buffer: 35
+matching: 0.8
+persist: true

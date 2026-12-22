@@ -141,16 +141,17 @@ class ReportsView(QWidget):
         hdr_row.addWidget(btn_view_exit_snap)
         h_lay.addLayout(hdr_row)
 
-        self.sessions_table = QTableWidget(0, 7)
+        self.sessions_table = QTableWidget(0, 8)
         self.sessions_table.setHorizontalHeaderLabels(
             [
                 "Session ID",
                 "Outside Arrival Time",
                 "Vault Entry Time",
                 "Vault Exit Time",
-                "Total Stay Duration",
+                "Dwell Time",
                 "Session Status",
                 "Related Snapshots",
+                "Person",
             ]
         )
         self.sessions_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -387,6 +388,7 @@ class ReportsView(QWidget):
                 dur_str,
                 s.status + (" | " + s.notes.split(" | ")[0] if s.notes.startswith("PERSON ") else ""),
                 ", ".join(snaps) or "None",
+                s.person_label or "Unknown",
             ]
             for c, v in enumerate(vals):
                 item = QTableWidgetItem(v)
@@ -459,7 +461,7 @@ class ReportsView(QWidget):
             snap_name = Path(rep["snapshot_path"]).name if rep.get("snapshot_path") else "None"
             raw_lbl = str(rep.get("person_label") or "")
             disp_lbl = (
-                "UNKNOWN / IDENTITY PENDING"
+                "UNCERTAIN"
                 if (not rep.get("permanent_person_id") or raw_lbl.upper().startswith("UNKNOWN"))
                 else raw_lbl
             )

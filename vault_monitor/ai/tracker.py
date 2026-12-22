@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from itertools import count
 import threading
 from types import SimpleNamespace
 from typing import Literal
@@ -66,6 +67,18 @@ def _build_tracker_args(
     )
 
 
+class CameraByteTracker(BYTETracker):
+    # Ultralytics otherwise resets the process-wide counter when a preview starts.
+    def reset_id(self):
+        self.ids = count(1)
+
+    def init_track(self, *args, **kwargs):
+        tracks = super().init_track(*args, **kwargs)
+        for track in tracks:
+            track.next_id = self.ids.__next__
+        return tracks
+
+
 class CameraTracker:
     """Independent multi-object tracker instance bound strictly to a single camera."""
 
@@ -87,7 +100,7 @@ class CameraTracker:
         args = _build_tracker_args(self.tracker_type, track_buffer=self.track_buffer)
         if self.tracker_type == "botsort":
             return BOTSORT(args, frame_rate=self.frame_rate)
-        return BYTETracker(args, frame_rate=self.frame_rate)
+        return CameraByteTracker(args, frame_rate=self.frame_rate)
 
     def reconfigure(
         self,

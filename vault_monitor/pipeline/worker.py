@@ -23,6 +23,8 @@ from vault_monitor.models.schemas import (
     AlertSeverity,
     Camera2LinesSchema,
     CameraRole,
+    EventStatus,
+    EventType,
     PolygonROISchema,
     ROIConfigSchema,
     TrackedPerson,
@@ -86,6 +88,7 @@ class CameraProcessingWorker:
         self._on_frame_processed = on_frame_processed
 
         self._recording_enabled: bool = recording_enabled
+        self.frame_lock = threading.Lock()
         self._run_id: int | None = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -161,7 +164,10 @@ class CameraProcessingWorker:
                 self._latest_view = view
             return view
 
-        if isinstance(self.detector, HumanDetectionEngine):
+        bundle = getattr(self, "bundle", None)
+        if bundle:
+            tracked = bundle.track(self.camera_id, frame)
+        elif isinstance(self.detector, HumanDetectionEngine):
             detections = self.detector.detect(frame, tracking=True)
             tracked = self.tracker_engine.get_tracker(self.camera_id).update(
                 detections, frame, minimum_confidence=self.detector.config.detection_confidence)
@@ -234,16 +240,44 @@ class CameraProcessingWorker:
                 has_polygon=(len(roi_cfg.polygon_points) >= 3),
             )
 
+        # Keep the buffered passage image when available. A disappearance can be
+        # confirmed after the person has left, when a new frame would be misleading.
+        for crossing in crossing_results:
+            if (crossing.event_status != EventStatus.CONFIRMED
+                    or crossing.event_type not in (EventType.VAULT_ENTRY, EventType.VAULT_EXIT,
+                                                   EventType.OUTSIDE_ENTRY, EventType.OUTSIDE_EXIT)
+                    or (crossing.frame_snapshot is not None and crossing.frame_snapshot.size)):
+                continue
+            visible = next((p for p in tracked if p.camera_id == crossing.camera_id
+                            and p.track_id == crossing.track_id), None)
+            if visible is not None:
+                crossing.frame_snapshot = frame.copy()
+                crossing.snapshot_time = now_dt
+                crossing.snapshot_bbox = visible.bbox
+                crossing.keypoints = visible.keypoints
+
+        if bundle and crossing_results:
+            bundle.local.skip = False
         if self.person_reid is not None:
-            self.person_reid.observe_frame(
-                self.camera_id,
-                tracked,
-                frame,
-                now_dt,
-                camera_name=camera_name,
-                allow_detection_capture=True,
-                run_id=eff_run_id,
-            )
+            try:
+                self.person_reid.observe_frame(
+                    self.camera_id,
+                    tracked,
+                    frame,
+                    now_dt,
+                    camera_name=camera_name,
+                    allow_detection_capture=True,
+                    run_id=eff_run_id,
+                )
+            except Exception:
+                # A failed appearance observation must not discard a confirmed crossing
+                # or associate it with a stale identity from an earlier frame.
+                logger.exception("Identity processing failed for camera %s", self.camera_id)
+                self.person_reid.invalidate_camera(self.camera_id)
+                for person in tracked:
+                    person.identity_label = "Unknown"
+                    person.identity_score = None
+                    person.activity_message = ""
 
         if self.event_manager is not None:
             self.event_manager.process_people(
@@ -252,6 +286,8 @@ class CameraProcessingWorker:
                 len(roi_cfg.inside_region) >= 3 or bool(roi_cfg.inner_line and roi_cfg.outer_line),
             )
 
+        if bundle:
+            bundle.measure("pipeline", t0)
         inf_ms = (time.perf_counter() - t0) * 1000.0
         view = CameraProcessedView(
             camera_id=self.camera_id,
@@ -284,7 +320,8 @@ class CameraProcessingWorker:
                 cam_cfg = self.camera_manager.get_camera_status(self.camera_id)
                 cam_name = cam_cfg.name if cam_cfg else f"Camera {self.camera_id}"
                 try:
-                    self.process_single_frame(pkt.frame, cam_name, pkt.timestamp, pkt.monotonic_ts)
+                    with self.frame_lock:
+                        self.process_single_frame(pkt.frame, cam_name, pkt.timestamp, pkt.monotonic_ts)
                 except Exception as exc:
                     logger.exception("Unhandled error processing frame on Camera %s", self.camera_id)
                     if self.alert_manager:

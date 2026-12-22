@@ -105,6 +105,8 @@ class PersonEventModel(Base):
 class MonitoringSessionModel(Base):
     __tablename__ = "monitoring_sessions"
 
+    permanent_person_id = Column(Integer, nullable=True)
+    entry_osnet = Column(Text, nullable=True)
     id = Column(Integer, primary_key=True, autoincrement=True)
     camera_id = Column(Integer, ForeignKey("cameras.id"), nullable=False, index=True)
     track_id = Column(Integer, nullable=False, index=True)
@@ -205,6 +207,10 @@ def _run_lightweight_migrations(engine) -> None:
             tcols = [r[1] for r in conn.execute(text(f"PRAGMA table_info({tbl})")).fetchall()]
             if "run_id" not in tcols:
                 conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN run_id INTEGER"))
+            if tbl == "monitoring_sessions" and "permanent_person_id" not in tcols:
+                conn.execute(text("ALTER TABLE monitoring_sessions ADD COLUMN permanent_person_id INTEGER"))
+            if tbl == "monitoring_sessions" and "entry_osnet" not in tcols:
+                conn.execute(text("ALTER TABLE monitoring_sessions ADD COLUMN entry_osnet TEXT"))
         roi_cols = [r[1] for r in conn.execute(text("PRAGMA table_info(roi_configurations)")).fetchall()]
         for col_name, col_def in (
             ("inside_region_json", "TEXT DEFAULT '[]' NOT NULL"),

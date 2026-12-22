@@ -21,7 +21,8 @@ def colour(patch):
 
 
 class Encoder:
-    def __init__(self):
+    def __init__(self, backend=None):
+        self.backend = backend
         self.lock = Lock()
         self.net = None
         self.failed = False
@@ -30,6 +31,9 @@ class Encoder:
         if self.failed or crop.shape[0] < 60 or crop.shape[1] < 20 or crop.std() < 4:
             return None
         image = cv2.resize(crop, (128, 256))
+        if self.backend:
+            deep = self.backend(crop)
+            return None if deep is None else self.combine(image, crop, deep)
         rgb = image[:, :, ::-1].astype(np.float32) / 255
         rgb = (rgb - [.485, .456, .406]) / [.229, .224, .225]
         with self.lock:
@@ -43,6 +47,9 @@ class Encoder:
                 logging.exception("OSNet unavailable. Identities will remain unknown")
                 self.failed = True
                 return None
+        return self.combine(image, crop, deep)
+
+    def combine(self, image, crop, deep):
         shirt, pants = image[50:120, 30:98], image[140:215, 30:98]
         gray = cv2.cvtColor(shirt, cv2.COLOR_BGR2GRAY)
         gradients = [np.abs(cv2.Sobel(gray, cv2.CV_32F, i, 1-i)).mean() for i in (0, 1)]
@@ -78,6 +85,12 @@ class Profile:
         return f"PERSON {self.number:02} | {self.sample[2]}"
 
 
+class VerifiedProfile(Profile):
+    @property
+    def label(self):
+        return f"Person {self.number}"
+
+
 class Registry:
     def __init__(self, encoder):
         self.encode = encoder
@@ -87,6 +100,24 @@ class Registry:
         self.traversals = {}
         self.initial_inside = None
         self.unresolved = {}
+        self.pending_crossings = {}
+
+    def verified(self, people, answers, now):
+        matches = {}
+        for person in people:
+            tid = person.track_id
+            pid, score, sample = answers.get(tid, (None, None, None))
+            if pid is None or sample is None:
+                continue
+            profile = self.profiles.get(pid)
+            if profile is None:
+                profile = VerifiedProfile(pid, sample.encoded, tid, (), now, "", 0., crop=sample.image)
+                self.profiles[pid] = profile
+            profile.track, profile.seen = tid, now
+            profile.sample, profile.score = sample.encoded, score or 0.
+            profile.zone = person.crossing_state.value
+            matches[tid] = profile
+        return matches
 
     def observe(self, people, frame, now, force):
         visible = {p.track_id for p in people}

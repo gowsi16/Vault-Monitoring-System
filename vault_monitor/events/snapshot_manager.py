@@ -6,6 +6,7 @@ import logging
 import threading
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import cv2
@@ -26,7 +27,7 @@ class SnapshotCaptureManager:
         self.config = config or SnapshotConfig()
         self.snapshots_root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._captured_keys: set[str] = set()
+        self._captured_keys: dict[str, None] = {}
 
     def set_snapshots_root(self, new_root: Path) -> None:
         with self._lock:
@@ -68,9 +69,6 @@ class SnapshotCaptureManager:
         with self._lock:
             if dedup_key in self._captured_keys:
                 return None
-            self._captured_keys.add(dedup_key)
-            if len(self._captured_keys) > 2000:
-                self._captured_keys = set(list(self._captured_keys)[-1000:])
 
         date_folder = timestamp.strftime("%Y-%m-%d")
         cam_folder = self.snapshots_root / date_folder / f"cam_{camera_id}"
@@ -82,7 +80,10 @@ class SnapshotCaptureManager:
         out_path = cam_folder / filename
 
         # Convert BGR -> RGB and save lossless PNG with embedded metadata while keeping original pixel content
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        try:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        except cv2.error as exc:
+            raise ValueError("Invalid BGR snapshot frame") from exc
         pil_img = Image.fromarray(rgb)
         meta = PngImagePlugin.PngInfo()
         meta.add_text("Timestamp", timestamp.isoformat())
@@ -93,7 +94,24 @@ class SnapshotCaptureManager:
         meta.add_text("EventType", event_type.value)
         if rfid_tag_id:
             meta.add_text("RFIDTagID", rfid_tag_id)
-        pil_img.save(out_path, format="PNG", pnginfo=meta, compress_level=1)
+        # Publish only a complete PNG. Reserve the key only after the rename succeeds,
+        # so storage failures can be retried without suppressing the event.
+        temp_path = None
+        try:
+            with NamedTemporaryFile(dir=cam_folder, suffix=".tmp", delete=False) as pending:
+                temp_path = Path(pending.name)
+                pil_img.save(pending, format="PNG", pnginfo=meta, compress_level=1)
+            with self._lock:
+                if dedup_key in self._captured_keys:
+                    return None
+                temp_path.replace(out_path)
+                temp_path = None
+                self._captured_keys[dedup_key] = None
+                if len(self._captured_keys) > 2000:
+                    self._captured_keys = dict.fromkeys(list(self._captured_keys)[-1000:])
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
         logger.info("Captured snapshot %s", out_path)
         return str(out_path)
 
@@ -109,12 +127,16 @@ class SnapshotCaptureManager:
         if crop_bgr is None or crop_bgr.size == 0:
             return None
         refs_dir = self.snapshots_root / "person_refs"
-        refs_dir.mkdir(parents=True, exist_ok=True)
         run_slug = f"run{run_id}" if run_id is not None else "cont"
         ts_slug = timestamp.strftime("%Y%m%d_%H%M%S_%f")[:-3]
         out_path = refs_dir / f"{run_slug}_cam{camera_id}_person{person_number:02d}_{ts_slug}.png"
-        rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
-        Image.fromarray(rgb).save(out_path, format="PNG", compress_level=1)
+        try:
+            refs_dir.mkdir(parents=True, exist_ok=True)
+            rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+            Image.fromarray(rgb).save(out_path, format="PNG", compress_level=1)
+        except (OSError, ValueError, cv2.error):
+            logger.exception("Cannot write person reference %s", out_path)
+            return None
         return str(out_path)
 
     def read_snapshot_metadata(self, path_str: str) -> dict[str, Any]:
@@ -176,30 +198,26 @@ class SnapshotCaptureManager:
         """Store isolated person crop, binary mask, and optional best frame outside snapshot gallery folders."""
         date_str = timestamp.strftime("%Y-%m-%d")
         out_dir = self.snapshots_root / "identity_assets" / date_str
-        out_dir.mkdir(parents=True, exist_ok=True)
         tag = f"{prefix}{suffix}" if prefix else f"evt_{event_id}{suffix}"
-
-        isolated_path: str | None = None
-        mask_path: str | None = None
-        best_path: str | None = None
-
-        if isolated_image is not None and isolated_image.size > 0:
-            iso_file = out_dir / f"{tag}_isolated.png"
-            if cv2.imwrite(str(iso_file), isolated_image):
-                isolated_path = str(iso_file)
-
-        if mask_crop is not None and mask_crop.size > 0:
-            mask_file = out_dir / f"{tag}_mask.png"
-            if cv2.imwrite(str(mask_file), mask_crop):
-                mask_path = str(mask_file)
-
-        if best_frame is not None and best_frame.size > 0:
-            best_file = out_dir / f"{tag}_best.png"
-            if cv2.imwrite(str(best_file), best_frame):
-                best_path = str(best_file)
-
-        return {
-            "isolated_image_path": isolated_path,
-            "mask_path": mask_path,
-            "best_snapshot_path": best_path,
-        }
+        paths: dict[str, str | None] = {"isolated_image_path": None, "mask_path": None, "best_snapshot_path": None}
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            logger.exception("Cannot create identity assets directory %s", out_dir)
+            return paths
+        for key, name, image in (
+            ("isolated_image_path", "isolated", isolated_image),
+            ("mask_path", "mask", mask_crop),
+            ("best_snapshot_path", "best", best_frame),
+        ):
+            if image is None or image.size == 0:
+                continue
+            path = str(out_dir / f"{tag}_{name}.png")
+            try:
+                if cv2.imwrite(path, image):
+                    paths[key] = path
+                else:
+                    logger.error("Cannot write identity asset %s", path)
+            except (OSError, ValueError, cv2.error):
+                logger.exception("Cannot write identity asset %s", path)
+        return paths

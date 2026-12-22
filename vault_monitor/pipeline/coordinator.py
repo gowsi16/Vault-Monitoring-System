@@ -31,6 +31,7 @@ from vault_monitor.roi.line_crossing import InsideLineCrossingEngine, OutsidePol
 from vault_monitor.roi.polygon_manager import PolygonROIManager
 from vault_monitor.security import CredentialCipher
 from .worker import CameraProcessingWorker
+from vault_monitor.events.rule_engine import RuleEngine
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,7 @@ class VaultSystemCoordinator:
         self._load_persisted_settings()
 
         self.alert_manager = AlertManager(db=self.db, thresholds=self.config.alerts)
+        self.rule_engine = RuleEngine(self.db, self.alert_manager)
         self.snapshot_manager = SnapshotCaptureManager(
             snapshots_root=self.config.paths.snapshots_dir,
             config=self.config.snapshots,
@@ -199,6 +201,12 @@ class VaultSystemCoordinator:
         if isinstance(rfid_mode, str) and rfid_mode:
             self.config.rfid_mode = rfid_mode
 
+    def enable_cross_camera_identity(self) -> None:
+        """Use Camera 1 enrollment for both monitoring workers and event reports."""
+        from vault_monitor.ai.live_gallery import Gallery
+        path = self.config.paths.resolve_person_db_path()
+        self.person_reid.cross_camera = Gallery(path.with_suffix(".gallery.sqlite3"))
+
     def start(self) -> None:
         if self._started:
             return
@@ -239,6 +247,11 @@ class VaultSystemCoordinator:
             self.outside_line_engine.reset()
             self.inside_line_engine.reset()
             self.person_reid.reset_runtime_caches()
+            bundle = getattr(getattr(self, "model_manager", None), "active", None)
+            if bundle:
+                for camera in (1,2):
+                    bundle.tracker.reset_camera(camera)
+                    bundle.counts[camera] = 0
             for cam_id in (1, 2):
                 self.tracker_engine.reset_camera(cam_id)
 
@@ -309,6 +322,8 @@ class VaultSystemCoordinator:
         while not self._housekeeping_stop.is_set():
             try:
                 self.occupancy_engine.check_periodic_rules()
+                self.rule_engine.evaluate(self.occupancy_engine.get_summary(),
+                                          run_id=self._active_run.id if self._active_run else None)
                 if self.config.rfid_mode != "disabled":
                     self.rfid_manager.check_pending_timeouts()
                     self.rfid_manager.poll_adapter()
@@ -380,7 +395,8 @@ class VaultSystemCoordinator:
         self.outside_line_engine.update_settings(self.config.crossing)
         self.inside_line_engine.update_settings(self.config.crossing)
         for worker in self.workers.values():
-            worker.set_inference_fps(self.config.ai.inference_fps)
+            bundle = getattr(worker, "bundle", None)
+            worker.set_inference_fps(bundle.cfg.fps if bundle else self.config.ai.inference_fps)
 
         self.snapshot_manager.update_config(self.config.snapshots)
         self.occupancy_engine.update_thresholds(self.config.alerts)
@@ -398,6 +414,7 @@ class VaultSystemCoordinator:
         return self.get_settings_dict()
 
     def get_settings_dict(self, include_db_stats: bool = True) -> dict[str, Any]:
+        bundle = getattr(getattr(self, "model_manager", None), "active", None)
         det_loaded = getattr(self.detector, "is_loaded", True)
         det_err = getattr(self.detector, "load_error", "")
         active_dev = getattr(self.detector, "active_device", "cpu")
@@ -410,7 +427,8 @@ class VaultSystemCoordinator:
             "snapshot_storage_dir": str(self.config.paths.snapshots_dir),
             "db_stats": self.db.get_db_stats() if include_db_stats else {},
             "rfid_mode": self.config.rfid_mode,
-            "model_loaded": det_loaded,
+            "model_loaded": bool(bundle) or det_loaded,
+            "active_model": "YOLO11n-Seg ONNX" if bundle else getattr(self.detector, "active_model", self.config.ai.detection_model),
             "model_error": det_err,
-            "active_device": active_dev,
+            "active_device": bundle.cfg.provider if bundle else active_dev,
         }

@@ -53,6 +53,12 @@ class PermanentPersonModel(PersonBase):
     total_observations = Column(Integer, default=0, nullable=False)
     entry_count = Column(Integer, default=0, nullable=False)
     exit_count = Column(Integer, default=0, nullable=False)
+    total_visits = Column(Integer, default=0, nullable=False)
+    last_entry_at = Column(DateTime, nullable=True)
+    last_exit_at = Column(DateTime, nullable=True)
+    total_dwell_seconds = Column(Float, default=0.0, nullable=False)
+    entry_snapshot_path = Column(Text, nullable=True)
+    exit_snapshot_path = Column(Text, nullable=True)
     osnet_embeddings_json = Column(Text, default="[]", nullable=False)
     appearance_features_json = Column(Text, default="{}", nullable=False)
 
@@ -64,7 +70,7 @@ class PersonActivityModel(PersonBase):
 
     activity_id = Column(Integer, primary_key=True, autoincrement=True)
     person_id = Column(Integer, ForeignKey("persons.person_id"), nullable=True, index=True)
-    person_label = Column(String(60), default="UNKNOWN / IDENTITY PENDING", nullable=False)
+    person_label = Column(String(60), default="UNCERTAIN", nullable=False)
     camera_id = Column(Integer, nullable=False)
     camera_name = Column(String(120), nullable=False)
     track_id = Column(Integer, nullable=False)
@@ -109,7 +115,7 @@ class PersonIdentityEventModel(PersonBase):
     camera_name = Column(String(120), nullable=False)
     event_type = Column(String(50), nullable=False, index=True)
     person_id = Column(Integer, ForeignKey("persons.person_id"), nullable=True, index=True)
-    person_label = Column(String(60), default="UNKNOWN / PENDING VERIFICATION", nullable=False)
+    person_label = Column(String(60), default="UNCERTAIN", nullable=False)
     track_id = Column(Integer, nullable=False)
     snapshot_path = Column(Text, nullable=True)
     mask_path = Column(Text, nullable=True)
@@ -246,6 +252,12 @@ class PersonIdentityDB:
                 ("activity_status", "TEXT NOT NULL DEFAULT 'PERSON_DETECTED'"),
                 ("activity_message", "TEXT NOT NULL DEFAULT ''"),
                 ("last_activity_at", "DATETIME"),
+                ("total_visits", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_entry_at", "DATETIME"),
+                ("last_exit_at", "DATETIME"),
+                ("total_dwell_seconds", "REAL NOT NULL DEFAULT 0"),
+                ("entry_snapshot_path", "TEXT"),
+                ("exit_snapshot_path", "TEXT"),
             ):
                 if cols and col_name not in cols:
                     conn.execute(text(f"ALTER TABLE persons ADD COLUMN {col_name} {ddl}"))
@@ -290,6 +302,12 @@ class PersonIdentityDB:
             "total_observations": int(row.total_observations or 0),
             "entry_count": row.entry_count,
             "exit_count": row.exit_count,
+            "total_visits": int(row.total_visits or 0),
+            "last_entry_at": row.last_entry_at,
+            "last_exit_at": row.last_exit_at,
+            "total_dwell_seconds": float(row.total_dwell_seconds or 0.0),
+            "entry_snapshot_path": row.entry_snapshot_path,
+            "exit_snapshot_path": row.exit_snapshot_path,
         }
 
     def _observation_dict(self, row: PersonObservationModel, include_embedding: bool = False) -> dict[str, Any]:
@@ -411,6 +429,11 @@ class PersonIdentityDB:
                 total_observations=0,
                 entry_count=1 if is_vault_entry else 0,
                 exit_count=1 if is_vault_exit else 0,
+                total_visits=1 if is_vault_entry else 0,
+                last_entry_at=timestamp if is_vault_entry else None,
+                last_exit_at=timestamp if is_vault_exit else None,
+                entry_snapshot_path=ref_snap if is_vault_entry else None,
+                exit_snapshot_path=ref_snap if is_vault_exit else None,
             )
             db.add(row)
             db.commit()
@@ -431,6 +454,7 @@ class PersonIdentityDB:
         appearance_features: dict[str, Any],
         is_vault_entry: bool = False,
         is_vault_exit: bool = False,
+        exit_dwell_seconds: float | None = None,
     ) -> dict[str, Any] | None:
         with self._lock, self._session_factory() as db:
             row = db.get(PermanentPersonModel, person_id)
@@ -443,8 +467,17 @@ class PersonIdentityDB:
                 row.latest_snapshot_path = snapshot_path
             if is_vault_entry:
                 row.entry_count += 1
+                row.total_visits += 1
+                row.last_entry_at = timestamp
+                row.entry_snapshot_path = snapshot_path or row.entry_snapshot_path
             if is_vault_exit:
                 row.exit_count += 1
+                row.last_exit_at = timestamp
+                row.exit_snapshot_path = snapshot_path or row.exit_snapshot_path
+                if exit_dwell_seconds is not None:
+                    row.total_dwell_seconds += exit_dwell_seconds
+                elif row.last_entry_at is not None and timestamp >= row.last_entry_at:
+                    row.total_dwell_seconds += (timestamp - row.last_entry_at).total_seconds()
             if quality_score >= row.best_quality_score and snapshot_path:
                 row.best_quality_score = quality_score
                 row.reference_snapshot = snapshot_path
@@ -588,7 +621,7 @@ class PersonIdentityDB:
 
             row = PersonActivityModel(
                 person_id=person_id,
-                person_label=person_label or "UNKNOWN / IDENTITY PENDING",
+                person_label=person_label or "UNCERTAIN",
                 camera_id=camera_id,
                 camera_name=camera_name,
                 track_id=int(track_id),
@@ -751,9 +784,13 @@ class PersonIdentityDB:
         event_type: str | None = None,
         run_id: int | None = None,
         limit: int = 300,
+        *,
+        event_ids: list[int] | None = None,
     ) -> list[dict[str, Any]]:
         with self._lock, self._session_factory() as db:
             q = db.query(PersonIdentityEventModel)
+            if event_ids is not None:
+                q = q.filter(PersonIdentityEventModel.event_id.in_(event_ids))
             if person_id is not None:
                 q = q.filter(PersonIdentityEventModel.person_id == person_id)
             if event_type:
@@ -762,6 +799,36 @@ class PersonIdentityDB:
                 q = q.filter(PersonIdentityEventModel.run_id == run_id)
             rows = q.order_by(desc(PersonIdentityEventModel.timestamp), desc(PersonIdentityEventModel.id)).limit(limit).all()
             return [self._report_dict(r) for r in rows]
+
+    def confirm_track_report(self, event_id: int, person_id: int, similarity: float,
+                             *, dwell: float = 0.) -> bool:
+        """Finish a pending crossing in place, retaining the original timestamp and photo."""
+        with self._lock, self._session_factory() as db:
+            rep = db.query(PersonIdentityEventModel).filter_by(event_id=event_id, camera_id=2).first()
+            person = db.get(PermanentPersonModel, person_id)
+            if (not rep or not person or rep.person_id is not None or
+                    rep.verification_status != "UNCERTAIN" or rep.event_type not in ("VAULT ENTRY", "VAULT EXIT")):
+                return False
+            entering = rep.event_type == "VAULT ENTRY"
+            rep.person_id = person_id
+            rep.person_label = person.person_label
+            rep.verification_status = "MATCHED_EXISTING"
+            rep.similarity_score = round(float(similarity), 4)
+            rep.updated_vault_status = "INSIDE" if entering else "OUTSIDE"
+            person.current_status = rep.updated_vault_status
+            person.last_seen = max(person.last_seen, rep.timestamp)
+            if entering:
+                person.entry_count += 1
+                person.total_visits += 1
+                person.last_entry_at = rep.timestamp
+                person.entry_snapshot_path = rep.snapshot_path
+            else:
+                person.exit_count += 1
+                person.last_exit_at = rep.timestamp
+                person.exit_snapshot_path = rep.snapshot_path
+                person.total_dwell_seconds += max(0., dwell)
+            db.commit()
+            return True
 
     def resolve_pending_report(self, report_id: int, target_person_id: int) -> dict[str, Any] | None:
         """Manually associate an UNCERTAIN / PENDING event with a registered Permanent Person."""

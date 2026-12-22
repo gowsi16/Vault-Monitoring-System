@@ -318,6 +318,17 @@ def test_scenario_7_two_people_simultaneous_independent_tracking_and_identity(tm
     persons = coord.person_db.list_persons()
     assert len(persons) == 2
     assert {p["person_label"] for p in persons} == {"Person 1", "Person 2"}
+    # Person 2 leaves under a fresh local track. Require gallery-based visit closure.
+    coord.event_manager.registries[2].encode = lambda crop: None
+    _feed_foot_sequence(coord, [(88, .65, y) for y in (.82, .55, .26, .20)],
+                        shirt_bgr=(30, 210, 40), pant_bgr=(170, 170, 175),
+                        start_dt=t0 + timedelta(seconds=10), start_mono=10)
+    visits = coord.db.list_sessions()
+    assert len(visits) == 2
+    closed = next(v for v in visits if v.status == "EXITED")
+    assert closed.track_id == 20 and closed.entry_snapshot_path and closed.exit_snapshot_path
+    assert coord.db.get_active_sessions()[0].track_id == 10
+    assert coord.person_reid.get_person_label_for_session(closed.id)["person_label"] == "Person 2"
 
 
 def test_scenario_8_reentry_reuses_same_permanent_person_id(tmp_path) -> None:
@@ -378,7 +389,7 @@ def test_scenario_9_ambiguous_identity_remains_pending_verification(tmp_path) ->
     )
     # Must NOT create a third forced Person or falsely assign Person 1/2
     assert len(coord.person_db.list_persons()) == 2
-    assert "UNKNOWN / IDENTITY PENDING" in views[-1].tracked_persons[0].activity_message
+    assert "UNCERTAIN" in views[-1].tracked_persons[0].activity_message
 
 
 def test_scenario_10_stationary_near_boundary_no_duplicate_events(tmp_path) -> None:
@@ -397,7 +408,6 @@ def test_scenario_10_stationary_near_boundary_no_duplicate_events(tmp_path) -> N
 def test_ui_and_api_activity_integration(tmp_path) -> None:
     """Verify Dashboard live movement panel, SnapshotsView Activity Timeline, ReportsView Entry/Exit filter & /api/activities."""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication
     from vault_monitor.ui.main_window import VaultMainWindow
 
@@ -422,13 +432,9 @@ def test_ui_and_api_activity_integration(tmp_path) -> None:
         assert not hasattr(win, "top_status_lbl")
         assert not hasattr(win, "api_lbl")
 
-        # Hover sidebar: starts hidden, shows on left-rail hover, hides cleanly
-        assert win.sidebar.isVisible() is False
-        app_qt.sendEvent(win.sidebar_rail, QEvent(QEvent.Type.Enter))
-        app_qt.processEvents()
+        # Persistent sidebar stays visible without hover auto-hide
+        assert not hasattr(win, "sidebar_rail")
         assert win.sidebar.isVisible() is True
-        win._hide_sidebar()
-        assert win.sidebar.isVisible() is False
 
         # 3 & 4: Start/Stop at right corner + Entry & Exit of person with snap
         win.dashboard_view.refresh_data()

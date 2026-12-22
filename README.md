@@ -2,6 +2,51 @@
 
 A modular, locally-running AI surveillance desktop and FastAPI application for monitoring movement between an **Outside Room (Camera 1)** and a secured **Inside Vault Room (Camera 2)** using pre-trained YOLO human detection, YOLO-Pose full-body validation, ByteTrack / BoT-SORT tracking, fixed polygon ROI crossing detection, automatic raw-frame snapshots, and modular RFID integration.
 
+## Model Manager
+
+Open **Model Manager** in the desktop sidebar for ONNX validation, configuration,
+version activation, rollback, performance and isolated previews. See
+[MODEL_MANAGER.md](MODEL_MANAGER.md) for model sources, setup and calibration.
+The managed pipeline uses its own gallery for each model and preprocessing
+combination. The original gallery remains available when deactivated.
+
+## Identify who entered or exited
+
+Launch `python main.py`, configure both cameras and their doorway regions as described in
+[DOORWAY.md](DOORWAY.md), enable entry and exit snapshots and start a monitoring session.
+Camera 1 registers a person after five consistent segmented observations. Camera 2
+verifies the same ID. The dashboard shows the person and temporary track number.
+Its **Vault entry and exit snapshots** list shows the latest confirmed movement,
+time and snapshot status. Double-click a saved image to open the original PNG.
+Announcements are on screen only.
+
+Camera 2 confirms entry from outside through the doorway to inside, and exit in
+reverse. Each identified visit stores the normalized mean of three to five segmented
+Camera 2 OSNet vectors at entry. With fewer than five samples, every sample must
+match both the combined appearance profile and its OSNet embedding. A confirmed
+crossing saves its photo immediately even if the identity is Unknown. The app can
+update that label for up to eight seconds while the original crossing sample is
+still part of the same continuous track's decision. Overlap or track loss resets
+the evidence.
+
+On exit the current vectors and their mean
+must all select the same open visit by cosine similarity, and the result must
+agree with the Camera 1 identity. A verified person with no corresponding open
+visit can still appear on an exit photo. Such an exit has no dwell time.
+A missing reference, tied score or disagreement
+leaves the visit open for manual review. The live visit count includes unresolved
+visits even if the camera no longer sees the person. The Reports tab lists the person,
+entry and exit timestamps, linked snapshots and dwell time for each completed visit.
+
+The shared local OSNet encoder runs on CPU. Detection and segmentation use the
+configured device. The gallery uses a minimum cosine of 0.84, a 0.07 lead over
+the runner-up and a novelty threshold of 0.58. Calibrate on footage from both cameras.
+Similar outfits can cause errors. Keep the unencrypted `vault_persons.gallery.sqlite3`
+with `vault_persons.db` and the main vault database when backing up or restoring.
+The main database now stores entry vectors with the visit. Existing historical records
+remain intact. Older profiles without gallery samples require Camera 1 enrollment
+and may receive a new number.
+
 ## Architecture (14 Modules)
 
 | Module | Location | Responsibility |

@@ -176,6 +176,9 @@ class TrackedPerson:
     inside_polygon_ratio: float = 0.0
     foot_point: tuple[float, float] = (0.0, 0.0)
     room_visible: bool | None = None
+    identity_label: str = ""
+    identity_score: float | None = None
+    identity_contours: list = field(default_factory=list)
     center_point: tuple[float, float] = (0.0, 0.0)
     head_point: tuple[float, float] = (0.0, 0.0)
     location_status: str = "UNKNOWN"
@@ -388,6 +391,8 @@ class SnapshotOut(BaseModel):
 
 class SessionOut(BaseModel):
     id: int
+    permanent_person_id: int | None = None
+    person_label: str | None = None
     camera_id: int
     track_id: int
     outside_arrival_time: datetime | None = None
@@ -424,6 +429,9 @@ class MonitoringRunOut(BaseModel):
 
 
 class SettingsUpdate(BaseModel):
+    detector_backend: str | None = None
+    rf_detr_model_size: str | None = None
+    rf_detr_inference_interval: float | None = Field(None, ge=0.0, le=5.0)
     detection_model: str | None = None
     pose_model: str | None = None
     tracker_type: str | None = None

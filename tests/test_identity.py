@@ -59,7 +59,7 @@ def test_person_two_exit_and_unknown_does_not_close_person_one(tmp_path):
     assert exited.notes.startswith("PERSON 02") and exited.exit_snapshot_path
     feed(2,[person(1,0),person(3,5)],1)
     assert len(coord.db.get_active_sessions())==1
-    assert "UNKNOWN" in coord.db.list_events()[0].validation_notes
+    assert "UNCERTAIN" in coord.db.list_events()[0].validation_notes
     # The outside worker confirms the same trajectory later, under an unrelated ID.
     mgr.registries[1].encode = encode
     for t in (3,4):

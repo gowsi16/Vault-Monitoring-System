@@ -473,6 +473,30 @@ class DatabaseManager:
             row = db.get(PersonEventModel, event_id)
             return self._event_to_out(row) if row else None
 
+    def identify_crossing(self, event_id: int, label: str, similarity: float, session: SessionOut | None) -> None:
+        """Refresh the existing crossing and its alerts after a short identity delay."""
+        with self._lock, self._session() as db:
+            event = db.get(PersonEventModel, event_id)
+            if not event:
+                return
+            event.validation_notes = (event.validation_notes or "").replace(
+                " | UNCERTAIN |", f" | {label} | score {similarity:.2f} |")
+            for alert in db.query(AlertModel).filter_by(event_id=event_id):
+                if alert.category in (AlertCategory.VAULT_ENTRY.value, AlertCategory.VAULT_EXIT.value):
+                    alert.title = alert.title.replace("Unknown", label, 1)
+                    alert.message = alert.message.replace("Unknown", label, 1)
+                    if session and session.exit_event_id == event_id:
+                        alert.session_id = session.id
+                        alert.message = alert.message.replace(
+                            "(no matched entry)", f"(Dwell {session.duration_seconds:.1f}s)")
+                elif (alert.category == AlertCategory.INCOMPLETE_SESSION.value
+                      and session and session.exit_event_id == event_id):
+                    alert.session_id = session.id
+                    alert.title = "Exit matched to entry"
+                    alert.message = f"{label} matched to session #{session.id} after verification."
+                    alert.severity = AlertSeverity.INFO.value
+            db.commit()
+
     def list_events(
         self,
         camera_id: int | None = None,
@@ -605,7 +629,16 @@ class DatabaseManager:
 
     # ---------- Monitoring Sessions (Transactional) ----------
 
-    def bind_person(self, session_id: int, track: int, label: str) -> bool:
+    def entry_vectors(self, session_ids: list[int]) -> dict[int, list[float]]:
+        """Keep appearance data out of session API responses and exports."""
+        with self._lock, self._session() as db:
+            rows = db.query(MonitoringSessionModel.id, MonitoringSessionModel.entry_osnet).filter(
+                MonitoringSessionModel.id.in_(session_ids),
+                MonitoringSessionModel.entry_osnet.isnot(None))
+            return {sid: json.loads(vector) for sid, vector in rows}
+
+    def bind_person(self, session_id: int, track: int, label: str, permanent_id: int | None = None,
+                    entry_vector: list[float] | None = None) -> bool:
         """Never move an open visit onto another visit's track in this run."""
         with self._lock, self._session() as db:
             row = db.get(MonitoringSessionModel, session_id)
@@ -622,6 +655,12 @@ class DatabaseManager:
             ).first()
             if conflict:
                 return False
+            if permanent_id is not None:
+                if row.permanent_person_id not in (None, permanent_id):
+                    return False
+                row.permanent_person_id = permanent_id
+                if entry_vector and row.entry_osnet is None:
+                    row.entry_osnet = json.dumps(entry_vector, allow_nan=False)
             row.track_id = track
             if label not in (row.notes or ""):
                 row.notes = f"{label} | {row.notes or ''}".strip(" |")
@@ -805,6 +844,8 @@ class DatabaseManager:
             dur = max(0.0, (datetime.utcnow() - row.entry_time).total_seconds())
         return SessionOut(
             id=row.id,
+            permanent_person_id=row.permanent_person_id,
+            person_label=f"Person {row.permanent_person_id}" if row.permanent_person_id else None,
             camera_id=row.camera_id,
             track_id=row.track_id,
             outside_arrival_time=row.outside_arrival_time,

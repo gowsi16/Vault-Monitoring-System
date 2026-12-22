@@ -77,6 +77,11 @@ class AppPaths:
 
 @dataclass
 class AIConfig:
+    # RF-DETR is the primary detector. YOLO remains an explicit fallback when
+    # the optional RF-DETR package/weights cannot be loaded.
+    detector_backend: str = "rf_detr"
+    rf_detr_model_size: str = "nano"  # nano, small, medium, large, 2xlarge
+    rf_detr_inference_interval: float = 0.0
     detection_model: str = "yolo11n.pt"
     pose_model: str = "yolo11n-pose.pt"
     seg_model: str = "yolo11n-seg.pt"
@@ -91,6 +96,10 @@ class AIConfig:
     reid_match_threshold: float = 0.78
     reid_uncertain_threshold: float = 0.60
     reid_margin_threshold: float = 0.06
+    # Combined global identity score. Keep these configurable for camera-specific calibration.
+    reid_weight: float = 0.65
+    appearance_weight: float = 0.25
+    body_weight: float = 0.10
     detect_snap_min_frames: int = 4
     recheck_interval_seconds: float = 3.0
 

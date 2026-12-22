@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from vault_monitor.models.schemas import EventOut, EventStatus, EventType, SessionOut
 from vault_monitor.pipeline.coordinator import VaultSystemCoordinator
 from vault_monitor.ui.theme import DARK_QSS
 from vault_monitor.ui.widgets.stat_card import StatCard, status_pill_style
@@ -46,11 +48,44 @@ class SnapshotPreviewDialog(QDialog):
             img_label.setPixmap(pix.scaled(820, 500, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         else:
             img_label.setText(f"Unable to load snapshot: {image_path}")
-        meta_lbl = QLabel(metadata_text)
+        meta_lbl = QLabel(f"{metadata_text}\n{image_path}")
+        meta_lbl.setTextFormat(Qt.PlainText)
+        meta_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         meta_lbl.setWordWrap(True)
         meta_lbl.setStyleSheet("color: #8b949e; padding: 8px; background: #161b22; border-radius: 6px;")
         layout.addWidget(img_label, 1)
         layout.addWidget(meta_lbl)
+
+
+def reports_for_events(coordinator: VaultSystemCoordinator, event_ids: Iterable[int | None]) -> dict[int, dict]:
+    """Fetch only crossing reports so unrelated detections cannot displace a saved identity."""
+    ids = sorted({eid for eid in event_ids if eid})
+    if not ids or not hasattr(coordinator, "person_db"):
+        return {}
+    reports = {}
+    for report in coordinator.person_db.list_identity_reports(event_ids=ids, limit=len(ids)):
+        reports.setdefault(report["event_id"], report)
+    return reports
+
+
+def event_person(report: dict | None, session: SessionOut | None = None) -> str:
+    if report is None:
+        return session.person_label if session and session.person_label else "Unknown"
+    if not report.get("permanent_person_id"):
+        return "Unknown"
+    return report["person_label"]
+
+
+def _visit_lookup(coordinator: VaultSystemCoordinator, events: list[EventOut], run_id: int | None) -> dict[int, SessionOut]:
+    """Use the linked visit when a crossing report has not reached the person database yet."""
+    if not any(ev.session_id for ev in events):
+        return {}
+    return {s.id: s for s in coordinator.db.list_sessions(run_id=run_id, limit=100)}
+
+
+def _vault_movement(event: EventOut, person: str) -> str:
+    action = "entered" if event.event_type == EventType.VAULT_ENTRY else "exited"
+    return f"{person} {action} the vault"
 
 
 def _get_cached_icon(cache: dict[str, QIcon], path_str: str | None, size: tuple[int, int] = (72, 46)) -> QIcon | None:
@@ -286,7 +321,7 @@ class CameraFullScreenDialog(QDialog):
         self.spec_lbl.setText(
             f"Stream Name: {cam.name if cam else f'Camera {self.camera_id}'}  |  Run: {sess_txt}\n"
             f"Resolution: {res_txt}  |  Actual FPS: {cam.actual_fps if cam else 0.0:.1f} (Cfg {cam.fps if cam else 15})\n"
-            f"AI Engine: {s['ai']['detection_model']} ({s['active_device']}) | Tracker: {s['ai']['tracker_type']}\n"
+            f"AI Engine: {s['active_model']} ({s['active_device']}) | Tracker: {s['ai']['tracker_type']}\n"
             f"AI Latency: {view.inference_ms:.1f} ms  |  Pending In/Out: {pend_in}/{pend_out}\n"
             f"Zones: Doorway [{dw_txt}] | Inside [{in_reg_txt}] | Outside [{out_reg_txt}] | Outer [{out_txt}] | Inner [{in_txt}]\n"
             f"Live States: {live_states}"
@@ -296,13 +331,21 @@ class CameraFullScreenDialog(QDialog):
             events = []
         else:
             events = self.coordinator.db.list_events(camera_id=self.camera_id, run_id=disp_run_id, limit=25)
-        sig = tuple((ev.id, ev.snapshot_path, ev.validation_notes) for ev in events)
+        reports = reports_for_events(self.coordinator, (ev.id for ev in events))
+        visits = _visit_lookup(self.coordinator, events, disp_run_id)
+        names = {ev.id: event_person(reports.get(ev.id), visits.get(ev.session_id)) for ev in events}
+        sig = tuple((ev.id, ev.snapshot_path, ev.validation_notes, names[ev.id]) for ev in events)
         if sig != self._last_events_sig:
             self._last_events_sig = sig
             self.events_list.clear()
             for ev in events:
                 sess_txt = f" | Session #{ev.session_id}" if ev.session_id else ""
-                txt = f"{ev.timestamp.strftime('%H:%M:%S')} — {ev.event_type.value}\nTrack {ev.track_id}{sess_txt}"
+                name = names[ev.id]
+                if ev.event_status == EventStatus.CONFIRMED and ev.event_type in (EventType.VAULT_ENTRY, EventType.VAULT_EXIT):
+                    movement = _vault_movement(ev, name)
+                else:
+                    movement = f"{name} | {ev.event_type.value}"
+                txt = f"{ev.timestamp.strftime('%H:%M:%S')} — {movement}\nTrack {ev.track_id}{sess_txt}"
                 if " | " in ev.validation_notes:
                     txt += "\n" + ev.validation_notes.split(" | ", 1)[1]
                 item = QListWidgetItem(txt)
@@ -344,7 +387,8 @@ class DashboardView(QWidget):
         self.session_duration_lbl = QLabel("Duration: 00:00:00")
         self.session_duration_lbl.setStyleSheet("color: #8b949e; font-weight: 600; font-size: 12px;")
 
-        self.overlay_chk = QCheckBox("Detection Boxes (Double-click camera for Details)")
+        self.overlay_chk = QCheckBox("Person IDs and boxes")
+        self.overlay_chk.setToolTip("Double-click either camera for the detailed view.")
         self.overlay_chk.setChecked(self.coordinator.config.preferences.show_ai_overlays_default)
         self.overlay_chk.toggled.connect(self._toggle_overlays)
 
@@ -467,17 +511,17 @@ class DashboardView(QWidget):
         ee_lay.setContentsMargins(10, 6, 10, 6)
         ee_lay.setSpacing(4)
         ee_hdr = QHBoxLayout()
-        ee_title = QLabel("Person Entry & Exit (With Snap)")
-        ee_title.setStyleSheet("font-weight: 700; font-size: 12px;")
+        self.crossing_title = QLabel("Vault entry and exit snapshots")
+        self.crossing_title.setStyleSheet("font-weight: 700; font-size: 12px;")
         self.entry_exit_count_lbl = QLabel("Entries: 0 | Exits: 0")
         self.entry_exit_count_lbl.setStyleSheet("color: #8b949e; font-size: 11px; font-weight: 600;")
-        ee_hdr.addWidget(ee_title)
+        ee_hdr.addWidget(self.crossing_title)
         ee_hdr.addStretch()
         ee_hdr.addWidget(self.entry_exit_count_lbl)
         ee_lay.addLayout(ee_hdr)
 
         self.entry_exit_snaps_list = QListWidget()
-        self.entry_exit_snaps_list.setIconSize(QSize(64, 42))
+        self.entry_exit_snaps_list.setIconSize(QSize(80, 48))
         self.entry_exit_snaps_list.setToolTip("Double-click any Entry / Exit snapshot to enlarge")
         self.entry_exit_snaps_list.itemDoubleClicked.connect(self._open_event_snapshot)
         ee_lay.addWidget(self.entry_exit_snaps_list, 1)
@@ -607,7 +651,7 @@ class DashboardView(QWidget):
                 if hasattr(self.coordinator, "person_reid")
                 else None
             )
-            id_txt = f"ID {tid} ({reid_info['person_label']}: {float(reid_info['similarity']):.2f})" if reid_info else f"ID {tid}"
+            id_txt = reid_info["person_label"] if reid_info and reid_info.get("person_id") else "Unknown"
             rows.append((
                 f"Cam {cam_id}",
                 id_txt,
@@ -621,7 +665,7 @@ class DashboardView(QWidget):
                 dur_str = f"{sec // 3600:02d}:{(sec % 3600) // 60:02d}:{sec % 60:02d}"
                 rows.append((
                     "Cam 2",
-                    f"ID {sess.track_id}",
+                    sess.person_label or "Unknown",
                     "INSIDE (Occluded)" if sess.status == "INSIDE" else sess.status,
                     sess.entry_time.strftime("%H:%M:%S"),
                     dur_str,
@@ -777,8 +821,6 @@ class DashboardView(QWidget):
             str(occ["outside_room_occupancy"]),
             f"Entries/Exits: {occ['outside_entries_today']}/{occ['outside_exits_today']} | Arrivals: {occ['outside_arrivals_today']}",
         )
-        self.card_entries.set_data(str(occ["vault_entries_today"]), en_sub)
-        self.card_exits.set_data(str(occ["vault_exits_today"]), ex_sub)
         self.card_pending.set_data(str(pend_total), f"In doorway: {pend_in} in / {pend_out} out")
         self.cam1_count_lbl.setText(f"Live Outside Count: {occ['outside_room_occupancy']}")
         self.cam2_count_lbl.setText(f"Live Inside Count: {occ['vault_visual_count']}")
@@ -791,22 +833,35 @@ class DashboardView(QWidget):
         if require_manual and disp_run_id is None:
             events = []
             alerts = []
+            crossings = []
         else:
             events = self.coordinator.db.list_events(run_id=disp_run_id, limit=30) if filt != "ALERTS" else []
             alerts = self.coordinator.alert_manager.list_alerts(run_id=disp_run_id, limit=20) if filt != "EVENTS" else []
-
-        reports_by_event: dict[int, dict[str, object]] = {}
-        if hasattr(self.coordinator, "person_db"):
-            for rep in self.coordinator.person_db.list_identity_reports(run_id=disp_run_id, limit=60):
-                reports_by_event[int(rep["event_id"])] = rep
-
-        self._refresh_entry_exit_snaps(disp_run_id, require_manual, reports_by_event)
+            # Camera 1 observations remain in Live Activity. Only Camera 2 confirms a vault visit.
+            crossings = [
+                ev for ev in self.coordinator.db.list_events(
+                    camera_id=2, event_status=EventStatus.CONFIRMED.value, run_id=disp_run_id, limit=25
+                ) if ev.event_type in (EventType.VAULT_ENTRY, EventType.VAULT_EXIT)
+            ]
+        reports_by_event = reports_for_events(self.coordinator, (ev.id for ev in events + crossings))
+        visits = _visit_lookup(self.coordinator, events + crossings, disp_run_id)
+        names = {ev.id: event_person(reports_by_event.get(ev.id), visits.get(ev.session_id))
+                 for ev in events + crossings}
+        latest = {}
+        for ev in crossings:
+            latest.setdefault(ev.event_type, f"{names[ev.id]} at {ev.timestamp:%H:%M:%S}")
+        self.card_entries.set_data(str(occ["vault_entries_today"]), latest.get(EventType.VAULT_ENTRY, en_sub))
+        self.card_exits.set_data(str(occ["vault_exits_today"]), latest.get(EventType.VAULT_EXIT, ex_sub))
+        self.entry_exit_count_lbl.setText(
+            f"Entries: {occ['vault_entries_today']} | Exits: {occ['vault_exits_today']}"
+        )
+        self._refresh_entry_exit_snaps(disp_run_id, require_manual, crossings, names, visits)
 
         sig = (
             filt,
             disp_run_id,
-            tuple((ev.id, ev.snapshot_path, ev.validation_notes) for ev in events),
-            tuple((a.id, a.severity.value) for a in alerts),
+            tuple((ev.id, ev.snapshot_path, ev.validation_notes, names[ev.id]) for ev in events),
+            tuple((a.id, a.severity.value, a.title, a.message) for a in alerts),
             tuple((eid, rep.get("person_label"), rep.get("quality_score")) for eid, rep in sorted(reports_by_event.items())),
         )
         if sig == self._last_activity_sig:
@@ -855,9 +910,15 @@ class DashboardView(QWidget):
                 sess_txt = f" | Session #{ev.session_id}" if ev.session_id else ""
                 rep = reports_by_event.get(ev.id)
                 reid_txt = ""
+                is_vault_crossing = ev.event_status == EventStatus.CONFIRMED and ev.event_type in (
+                    EventType.VAULT_ENTRY, EventType.VAULT_EXIT
+                )
+                if is_vault_crossing:
+                    nice = _vault_movement(ev, names[ev.id])
                 if rep:
+                    person_text = "" if is_vault_crossing else f"{event_person(rep)} "
                     reid_txt = (
-                        f" | {rep.get('person_label')} "
+                        f" | {person_text}"
                         f"[{rep.get('identity_verification_status')} | Sim {float(rep.get('appearance_similarity') or 0.0):.2f}]"
                     )
                 txt = (
@@ -868,7 +929,7 @@ class DashboardView(QWidget):
                     txt += f"\nQuality Warning: {rep['quality_warning']}"
                 elif " | " in ev.validation_notes:
                     txt += "\n" + ev.validation_notes.split(" | ", 1)[1]
-                thumb_path = (rep.get("snapshot_path") if rep else None) or ev.snapshot_path
+                thumb_path = ev.snapshot_path
                 item = QListWidgetItem(txt)
                 icon = _get_cached_icon(self._icon_cache, thumb_path)
                 if icon is not None:
@@ -932,7 +993,7 @@ class DashboardView(QWidget):
                         if hasattr(self.coordinator, "person_reid")
                         else None
                     )
-                    lbl = reid_info["person_label"] if reid_info else "UNKNOWN / IDENTITY PENDING"
+                    lbl = reid_info["person_label"] if reid_info else "UNCERTAIN"
                     msg = format_activity_message(lbl, act, cid)
                 rows.append((cid, p.track_id, act, loc, msg))
 
@@ -947,7 +1008,7 @@ class DashboardView(QWidget):
             self.live_movement_list.addItem(empty)
             return
         for cid, tid, act, loc, msg in rows:
-            item = QListWidgetItem(f"[Cam {cid} | Track {tid}] {msg}  [{act} | {loc}]")
+            item = QListWidgetItem(f"{msg}  [Cam {cid} | Track {tid}]")
             item.setForeground(self._movement_color(act))
             self.live_movement_list.addItem(item)
 
@@ -955,34 +1016,21 @@ class DashboardView(QWidget):
         self,
         disp_run_id: int | None,
         require_manual: bool,
-        reports_by_event: dict[int, dict[str, object]],
+        ee_events: list[EventOut],
+        names: dict[int, str],
+        sessions_by_id: dict[int, SessionOut],
     ) -> None:
-        ee_types = {"VAULT ENTRY", "VAULT_ENTRY", "VAULT EXIT", "VAULT_EXIT", "OUTSIDE ENTRY", "OUTSIDE EXIT", "OUTSIDE_EXIT"}
-        if require_manual and disp_run_id is None:
-            ee_events = []
-        else:
-            all_evs = self.coordinator.db.list_events(run_id=disp_run_id, limit=60)
-            ee_events = [ev for ev in all_evs if ev.event_type.value in ee_types]
-
-        sessions_by_id: dict[int, object] = {}
-        if not (require_manual and disp_run_id is None):
-            for s in self.coordinator.db.list_sessions(run_id=disp_run_id, limit=100):
-                sessions_by_id[s.id] = s
-
         ee_sig = (
             disp_run_id,
-            tuple((ev.id, ev.snapshot_path, ev.session_id) for ev in ee_events),
-            tuple((ev.id, (reports_by_event.get(ev.id) or {}).get("person_label")) for ev in ee_events),
+            tuple((ev.id, ev.snapshot_path, ev.session_id, names[ev.id]) for ev in ee_events),
+            tuple((s.id, s.duration_seconds) for s in sessions_by_id.values() if s.exit_time),
         )
         if ee_sig == self._last_ee_sig:
             return
         self._last_ee_sig = ee_sig
 
-        entries_cnt = sum(1 for ev in ee_events if "ENTRY" in ev.event_type.value)
-        exits_cnt = sum(1 for ev in ee_events if "EXIT" in ev.event_type.value)
-        self.entry_exit_count_lbl.setText(f"Entries: {entries_cnt} | Exits: {exits_cnt}")
-
         self.entry_exit_snaps_list.clear()
+        self.crossing_title.setText("Vault entry and exit snapshots")
         if require_manual and disp_run_id is None:
             placeholder = QListWidgetItem("Start a session to capture person Entry & Exit snapshots.")
             placeholder.setForeground(Qt.gray)
@@ -994,34 +1042,27 @@ class DashboardView(QWidget):
             self.entry_exit_snaps_list.addItem(placeholder)
             return
 
-        for ev in ee_events[:25]:
-            rep = reports_by_event.get(ev.id)
-            raw_lbl = str(rep.get("person_label") or "") if rep else ""
-            if rep and raw_lbl and not raw_lbl.upper().startswith("UNKNOWN"):
-                p_lbl = raw_lbl
-            elif rep:
-                p_lbl = "UNKNOWN / IDENTITY PENDING"
-            else:
-                p_lbl = f"Track {ev.track_id}"
-            thumb_path = (
-                (rep.get("snapshot_path") if rep else None)
-                or (rep.get("isolated_image_path") if rep else None)
-                or ev.snapshot_path
-            )
-            sess_obj = sessions_by_id.get(ev.session_id) if ev.session_id else None
-            stay_txt = ""
-            if "EXIT" in ev.event_type.value and sess_obj is not None:
-                stay_txt = f" | Stay {float(getattr(sess_obj, 'duration_seconds', 0.0)):.1f}s"
-            kind_txt = "EXIT" if "EXIT" in ev.event_type.value else "ENTRY"
-            txt = (
-                f"{ev.timestamp.strftime('%H:%M:%S')} — {p_lbl} [{ev.event_type.value}]"
-                f"{stay_txt}\n{ev.camera_name} | Track {ev.track_id}"
-            )
-            item = QListWidgetItem(txt)
-            icon = _get_cached_icon(self._icon_cache, thumb_path, size=(64, 42))
+        for idx, ev in enumerate(ee_events):
+            session = sessions_by_id.get(ev.session_id)
+            person = names[ev.id]
+            exiting = ev.event_type == EventType.VAULT_EXIT
+            # A report may point at a better recognition frame. Show the actual crossing snapshot.
+            icon = _get_cached_icon(self._icon_cache, ev.snapshot_path, size=(80, 48))
+            saved = "Snapshot saved" if icon else ("Snapshot unavailable" if ev.snapshot_path else "Snapshot not saved")
+            details = f"{saved} | Track {ev.track_id}"
+            if exiting and session and session.exit_event_id == ev.id and session.exit_time:
+                details += f" | Dwell {session.duration_seconds:.1f}s"
+            elif exiting and ev.session_id is None:
+                details += " | No paired entry"
+            item = QListWidgetItem(f"{ev.timestamp:%H:%M:%S}  {_vault_movement(ev, person)}\n{details}")
+            if idx == 0:
+                self.crossing_title.setText(f"Latest · {_vault_movement(ev, person)}")
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
             if icon is not None:
                 item.setIcon(icon)
-            if thumb_path:
-                item.setData(Qt.UserRole, thumb_path)
-            item.setForeground(Qt.cyan if kind_txt == "EXIT" else Qt.green)
+                item.setData(Qt.UserRole, ev.snapshot_path)
+            item.setToolTip(f"{ev.camera_name} | {ev.timestamp:%Y-%m-%d %H:%M:%S} UTC\n{ev.snapshot_path or saved}")
+            item.setForeground(Qt.cyan if exiting else Qt.green)
             self.entry_exit_snaps_list.addItem(item)

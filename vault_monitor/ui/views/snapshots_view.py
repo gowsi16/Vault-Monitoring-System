@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 
 from vault_monitor.database.person_db import compare_observation_dicts
 from vault_monitor.pipeline.coordinator import VaultSystemCoordinator
-from vault_monitor.ui.views.dashboard_view import SnapshotPreviewDialog
+from vault_monitor.ui.views.dashboard_view import SnapshotPreviewDialog, event_person, reports_for_events
 from vault_monitor.ui.widgets.stat_card import status_pill_style
 
 
@@ -595,10 +595,15 @@ class SnapshotsView(QWidget):
                 run_id=run_id,
                 limit=300,
             )
+            reports = reports_for_events(self.coordinator, (s.event_id for s in snaps))
+            sessions = {}
+            if any(s.session_id and s.event_id not in reports for s in snaps):
+                sessions = {s.id: s for s in self.coordinator.db.list_sessions(run_id=run_id, limit=300)}
             for s in snaps:
+                person = event_person(reports.get(s.event_id), sessions.get(s.session_id))
                 sess_txt = f"Session #{s.session_id}" if s.session_id else "Session —"
                 caption = (
-                    f"{s.event_type.value}\n"
+                    f"{person} | {s.event_type.value}\n"
                     f"{s.camera_name}\n"
                     f"{s.timestamp.strftime('%Y-%m-%d %H:%M:%S')} | Track {s.track_id} | {sess_txt}"
                 )
@@ -655,6 +660,7 @@ class SnapshotsView(QWidget):
                 icon = QIcon(pix.scaled(260, 155, Qt.KeepAspectRatio, Qt.SmoothTransformation))
             item = QListWidgetItem(icon, caption)
             item.setData(Qt.UserRole, (str(p), caption))
+            item.setToolTip(f"{caption}\n{p}")
             self.gallery_list.addItem(item)
             shown += 1
         self.count_lbl.setText(f"Showing {shown} snapshot(s) (Double-click any card to inspect full resolution)")
@@ -716,13 +722,15 @@ class SnapshotsView(QWidget):
             f"First Seen: {f_str}  |  Last Seen: {l_str}  |  "
             f"Observations: {person.get('total_observations', 0)}  |  "
             f"Entries: {person['entry_count']}  |  Exits: {person['exit_count']}  |  "
+            f"Visits: {person.get('total_visits', 0)}  |  "
+            f"Total Dwell: {float(person.get('total_dwell_seconds') or 0.0) / 3600.0:.2f} h  |  "
             f"Last Similarity: {float(person.get('last_similarity') or 0.0):.2f}"
         )
 
         # A. Images
-        orig = person.get("original_snapshot_path")
+        orig = person.get("entry_snapshot_path") or person.get("original_snapshot_path")
         best = person.get("best_snapshot_path") or orig
-        latest = person.get("latest_snapshot_path") or best
+        latest = person.get("exit_snapshot_path") or person.get("latest_snapshot_path") or best
         self.tile_original.set_image(orig, f"First: {f_str}", f"{person['person_label']} — Original Reference")
         self.tile_best.set_image(best, f"Quality: {float(person.get('best_quality_score') or 0.0):.2f}", f"{person['person_label']} — Best Reference")
         self.tile_latest.set_image(latest, f"Latest: {l_str}", f"{person['person_label']} — Latest Snapshot")

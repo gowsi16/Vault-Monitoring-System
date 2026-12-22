@@ -55,7 +55,7 @@ def format_activity_message(person_label: str, activity_status: str, camera_id: 
     subject = (
         person_label
         if (person_label and not person_label.upper().startswith("UNKNOWN"))
-        else "UNKNOWN / IDENTITY PENDING"
+        else "UNCERTAIN"
     )
     if activity_status == ActivityStatus.PERSON_DETECTED.value:
         cam_side = "outside camera" if camera_id == 1 else "inside camera"
@@ -89,7 +89,7 @@ class ReIDOutcome:
 
     permanent_person_id: int | None
     person_label: str
-    verification_status: str  # MATCHED_EXISTING | NEW_PERSON_REGISTERED | UNKNOWN / PENDING VERIFICATION
+    verification_status: str  # MATCHED_EXISTING | NEW_PERSON_REGISTERED | UNCERTAIN
     similarity: float
     previous_vault_status: str
     updated_vault_status: str
@@ -161,6 +161,15 @@ def _has_distinct_colour_conflict(feat_a: dict[str, Any], feat_b: dict[str, Any]
     return False
 
 
+def _body_similarity(feat_a: dict[str, Any], feat_b: dict[str, Any]) -> float:
+    """Small, deliberately conservative body/build cue independent of clothing colour."""
+    wa = float(feat_a.get("aspect_wh") or 0.0)
+    wb = float(feat_b.get("aspect_wh") or 0.0)
+    if wa <= 0 or wb <= 0:
+        return 0.5
+    return float(max(0.0, min(1.0, 1.0 - abs(wa - wb) / 0.45)))
+
+
 class PermanentPersonReIDService:
     """Orchestrates person segmentation, appearance extraction, OSNet Re-ID, and quality retries."""
 
@@ -185,6 +194,10 @@ class PermanentPersonReIDService:
         self._lock = threading.RLock()
         self._recent_frames: dict[int, deque[tuple[float, datetime, np.ndarray, dict[int, tuple[tuple[float, float, float, float], float, list[tuple[float, float, float]] | None]]]]] = {}
         self._session_person_map: dict[int, tuple[int, str]] = {}
+        self._visible = {}
+        self._gallery = {}
+        self.cross_camera = None
+        self.verified_samples = {}
         self._track_person_map: dict[tuple[int, int], tuple[int, str, float, float]] = {}
         self._detect_states: dict[tuple[int, int], _DetectTrackState] = {}
         self._processed_events: set[int] = set()
@@ -205,9 +218,31 @@ class PermanentPersonReIDService:
         """Clear ephemeral per-run buffers without touching the persistent permanent person DB."""
         with self._lock:
             self._recent_frames.clear()
+            self.verified_samples.clear()
+            if self.cross_camera is not None:
+                with self.cross_camera.lock:
+                    self.cross_camera.windows.clear()
+                    self.cross_camera.history.clear()
+                    self.cross_camera.last_frame.clear()
+            self._visible.clear()
+            self._gallery.clear()
+            self._session_person_map.clear()
             self._track_person_map.clear()
             self._detect_states.clear()
             self._pending_retries.clear()
+
+    def invalidate_camera(self, camera_id: int) -> None:
+        """Discard stale track evidence if a camera's identity pass failed."""
+        with self._lock:
+            self.verified_samples.pop(camera_id, None)
+            self._recent_frames.pop(camera_id, None)
+            self._visible.pop(camera_id, None)
+            for cache in (self._track_person_map, self._detect_states, self._pending_retries):
+                for key in list(cache):
+                    if key[0] == camera_id:
+                        cache.pop(key)
+            if self.cross_camera is not None:
+                self.cross_camera.clear_camera(camera_id)
 
     def get_person_label_for_session(self, session_id: int) -> dict[str, Any] | None:
         with self._lock:
@@ -228,7 +263,7 @@ class PermanentPersonReIDService:
         if mapped:
             pid, label, sim, _ = mapped
             return {"person_id": pid, "person_label": label, "similarity": sim}
-        if dst and dst.last_verification:
+        if self.cross_camera is None and dst and dst.last_verification:
             return {"person_id": None, "person_label": dst.last_verification, "similarity": dst.last_similarity}
         return None
 
@@ -243,6 +278,22 @@ class PermanentPersonReIDService:
         run_id: int | None = None,
     ) -> None:
         """Record recent candidates, run retry QC upgrades, and auto-snap/recheck detected persons."""
+        if self.cross_camera is not None:
+            answers = self.cross_camera.process(self, camera_id, tracked_persons, frame_bgr, now_dt, run_id)
+            with self._lock:
+                self.verified_samples[camera_id] = answers
+                for key in list(self._track_person_map):
+                    if key[0] == camera_id:
+                        del self._track_person_map[key]
+                for person in tracked_persons:
+                    tid = person.track_id
+                    pid, score, _ = answers[tid]
+                    options = self.cross_camera.options
+                    person.identity_label = f"Person {pid}" if pid else (options.unknown if options else "Unknown")
+                    person.identity_score = score
+                    if pid:
+                        self._track_person_map[camera_id, tid] = (
+                            pid, person.identity_label, score or 0., time.monotonic())
         now_m = time.monotonic()
         track_meta: dict[int, tuple[tuple[float, float, float, float], float, list[tuple[float, float, float]] | None]] = {
             int(p.track_id): (tuple(p.bbox), float(p.confidence), p.keypoints)
@@ -252,10 +303,11 @@ class PermanentPersonReIDService:
         expired: list[tuple[tuple[int, int], _PendingRetry]] = []
         upgrades: list[tuple[tuple[int, int], _PendingRetry, tuple[tuple[float, float, float, float], float, list[tuple[float, float, float]] | None], SnapshotQualityAssessment]] = []
         detect_tasks: list[tuple[TrackedPerson, bool]] = []
-        min_det_frames = max(1, int(getattr(self.ai_config, "detect_snap_min_frames", 4)))
+        min_det_frames = max(5 if self.cross_camera else 1, int(getattr(self.ai_config, "detect_snap_min_frames", 4)))
         recheck_sec = max(1.0, float(getattr(self.ai_config, "recheck_interval_seconds", 3.0)))
 
         with self._lock:
+            self._visible[camera_id] = set(track_meta)
             buf = self._recent_frames.get(camera_id)
             if buf is None:
                 buf = deque(maxlen=6)
@@ -344,7 +396,7 @@ class PermanentPersonReIDService:
                 tid = int(p.track_id)
                 mapped = self._track_person_map.get((camera_id, tid))
                 pid = mapped[0] if mapped else None
-                label = mapped[1] if mapped else "UNKNOWN / IDENTITY PENDING"
+                label = mapped[1] if mapped else "UNCERTAIN"
                 act_status = p.activity_status or (
                     ActivityStatus.PERSON_DETECTED.value if camera_id == 1 else ActivityStatus.OUTSIDE_VAULT.value
                 )
@@ -464,6 +516,38 @@ class PermanentPersonReIDService:
             logger.exception("OSNet embedding extraction failed")
         return seg, features, emb_list
 
+    def confirm_crossing_activity(self, event, pid, label, session):
+        if session:
+            with self._lock:
+                self._session_person_map[session.id] = pid, label
+        entering = event.event_type == EventType.VAULT_ENTRY
+        status = ActivityStatus.ENTERED_VAULT if entering else ActivityStatus.EXITED_VAULT
+        self.person_db.record_activity(
+            person_id=pid, person_label=label, camera_id=2, camera_name=event.camera_name,
+            track_id=event.track_id, timestamp=event.timestamp,
+            location_status=LocationStatus.INSIDE.value if entering else LocationStatus.OUTSIDE.value,
+            activity_status=status.value, description=format_activity_message(label, status.value, 2),
+            update_location=True,
+        )
+
+    def active_identities(self, sessions):
+        with self._lock:
+            if self.cross_camera is not None:
+                return {s.id: s.permanent_person_id for s in sessions if s.permanent_person_id}
+            return {s.id: self._session_person_map[s.id][0] for s in sessions
+                    if s.id in self._session_person_map}
+
+    def _remember(self, pid, camera, track, embedding):
+        if not embedding:
+            return
+        with self._lock:
+            gallery = self._gallery.setdefault(pid, {})
+            samples = gallery.setdefault((camera, track), deque(maxlen=5))
+            if not any(_cosine_similarity(embedding, e) > .995 for e in samples):
+                samples.append(embedding)
+            if len(gallery) > 4:
+                del gallery[next(iter(gallery))]
+
     def _score_candidate(
         self,
         emb_list: list[float],
@@ -473,10 +557,23 @@ class PermanentPersonReIDService:
         p_embs = person.get("osnet_embeddings") or []
         if not p_embs:
             return 0.0
-        deep_sim = max(_cosine_similarity(emb_list, e) for e in p_embs)
+        # Adapted from Surendirakrishna/reidentification's top_k_tracks strategy.
+        with self._lock:
+            tracks = [list(samples) for samples in self._gallery.get(person["person_id"], {}).values()]
+        scores = [np.mean(sorted((_cosine_similarity(emb_list, e) for e in samples),
+                                 reverse=True)[:3]) for samples in tracks or [p_embs]]
+        deep_sim = float(np.mean(sorted(scores, reverse=True)[:3]))
         p_feat = person.get("appearance_features") or {}
         attr_sim = compute_attribute_similarity(features, p_feat) if p_feat else deep_sim
-        combined = 0.78 * deep_sim + 0.22 * attr_sim
+        body_sim = _body_similarity(features, p_feat) if p_feat else 0.5
+        # Configurable initial engineering weights: OSNet 65%, appearance 25%, body 10%.
+        weights = np.asarray([
+            float(self.ai_config.reid_weight),
+            float(self.ai_config.appearance_weight),
+            float(self.ai_config.body_weight),
+        ], dtype=np.float32)
+        weights = weights / max(float(weights.sum()), 1e-8)
+        combined = float(weights[0]) * deep_sim + float(weights[1]) * attr_sim + float(weights[2]) * body_sim
         if p_feat and _has_distinct_colour_conflict(features, p_feat):
             combined *= 0.85
         return float(max(0.0, min(1.0, combined)))
@@ -488,9 +585,18 @@ class PermanentPersonReIDService:
         camera_id: int,
         track_id: int,
         session_id: int | None,
+        event_type: EventType | None = None,
     ) -> tuple[int | None, str, str, float, str]:
         """Match against registered permanent people without ever forcing a dubious identity."""
         persons = self.person_db.list_persons(include_embeddings=True)
+        with self._lock:
+            occupied = {v[0] for (cam, tid), v in self._track_person_map.items()
+                        if cam == camera_id and tid != track_id and tid in self._visible.get(cam, ())}
+        persons = [p for p in persons if p["person_id"] not in occupied]
+        # An exit is a constrained association: never match against people already outside,
+        # and never let a stale camera-track continuity hint override this state.
+        if event_type == EventType.VAULT_EXIT:
+            persons = [p for p in persons if str(p.get("vault_status", "")).upper() == "INSIDE"]
 
         # Continuity hints from active vault session or active per-camera tracker ID
         continuity_pid: int | None = None
@@ -499,6 +605,11 @@ class PermanentPersonReIDService:
                 continuity_pid = self._session_person_map[session_id][0]
             elif (camera_id, track_id) in self._track_person_map:
                 continuity_pid = self._track_person_map[(camera_id, track_id)][0]
+
+        if event_type == EventType.VAULT_EXIT:
+            continuity_pid = None
+            if not persons or not emb_list:
+                return None, "UNCERTAIN", "UNCERTAIN", 0.0, "OUTSIDE"
 
         if emb_list is None:
             # Flat/small/unusable crop for OSNet -> never invent matches across distinct visits
@@ -515,7 +626,7 @@ class PermanentPersonReIDService:
                             round(attr_sim, 4),
                             matched.get("vault_status", "OUTSIDE"),
                         )
-            return None, "UNKNOWN / PENDING VERIFICATION", "UNKNOWN / PENDING VERIFICATION", 0.0, "OUTSIDE"
+            return None, "UNCERTAIN", "UNCERTAIN", 0.0, "OUTSIDE"
 
         if not persons:
             return None, "", "NEW_PERSON_REGISTERED", 1.0, "OUTSIDE"
@@ -534,7 +645,7 @@ class PermanentPersonReIDService:
             cont_item = next(((s, p) for s, p in scored if p["person_id"] == continuity_pid), None)
             if cont_item is not None:
                 c_score, c_person = cont_item
-                if c_score >= 0.55 and not _has_distinct_colour_conflict(features, c_person.get("appearance_features") or {}):
+                if (event_type != EventType.VAULT_EXIT or str(c_person.get("vault_status", "")).upper() == "INSIDE") and c_score >= 0.55 and not _has_distinct_colour_conflict(features, c_person.get("appearance_features") or {}):
                     return (
                         c_person["person_id"],
                         c_person["person_label"],
@@ -551,8 +662,8 @@ class PermanentPersonReIDService:
             if len(scored) > 1 and (best_score - second_score) < margin_thresh:
                 return (
                     None,
-                    "UNKNOWN / PENDING VERIFICATION",
-                    "UNKNOWN / PENDING VERIFICATION",
+                    "UNCERTAIN",
+                    "UNCERTAIN",
                     round(best_score, 4),
                     "OUTSIDE",
                 )
@@ -564,11 +675,11 @@ class PermanentPersonReIDService:
                 best_person.get("vault_status", "OUTSIDE"),
             )
 
-        if best_score >= uncertain_thresh:
+        if best_score >= uncertain_thresh or event_type == EventType.VAULT_EXIT:
             return (
                 None,
-                "UNKNOWN / PENDING VERIFICATION",
-                "UNKNOWN / PENDING VERIFICATION",
+                "UNCERTAIN",
+                "UNCERTAIN",
                 round(best_score, 4),
                 "OUTSIDE",
             )
@@ -584,6 +695,8 @@ class PermanentPersonReIDService:
         session: SessionOut | None = None,
         run_id: int | None = None,
         seg_result: SegmentationResult | None = None,
+        eligible_exit_ids: set[int] | None = None,
+        paired_entry_time: datetime | None = None,
     ) -> ReIDOutcome | None:
         """Run full Snapshot QC -> Segmentation -> Appearance -> OSNet Re-ID for a confirmed crossing."""
         if event.event_type not in CONFIRMED_REID_EVENTS:
@@ -634,7 +747,7 @@ class PermanentPersonReIDService:
             mask_crop=seg.mask_crop,
             best_frame=best_frame_copy,
         )
-        effective_snap = assets["best_snapshot_path"] or event.snapshot_path
+        effective_snap = event.snapshot_path or assets["best_snapshot_path"]
 
         session_id = session.id if session is not None else event.session_id
         pid, label, verif_status, sim, prev_status, emb_list = self._multi_frame_resolve(
@@ -645,10 +758,13 @@ class PermanentPersonReIDService:
             camera_id=event.camera_id,
             track_id=event.track_id,
             session_id=session_id,
+            event_type=event.event_type,
         )
 
         is_vault_entry = event.event_type == EventType.VAULT_ENTRY
         is_vault_exit = event.event_type == EventType.VAULT_EXIT
+        if is_vault_exit and eligible_exit_ids is not None and pid not in eligible_exit_ids:
+            pid, label, verif_status = None, "UNCERTAIN", "UNCERTAIN"
         if is_vault_entry:
             updated_status = "INSIDE"
         elif is_vault_exit:
@@ -687,9 +803,16 @@ class PermanentPersonReIDService:
                 appearance_features=features,
                 is_vault_entry=is_vault_entry,
                 is_vault_exit=is_vault_exit,
+                # A recognized exit without a matching entry has no known duration.
+                exit_dwell_seconds=(
+                    max(0., (event.timestamp - paired_entry_time).total_seconds()) if paired_entry_time
+                    else (0. if self.cross_camera is not None else None)
+                ),
             )
         else:
-            updated_status = "PENDING VERIFICATION" if verif_status.startswith("UNKNOWN") else updated_status
+            updated_status = "UNCERTAIN"
+            with self._lock:
+                self._track_person_map.pop((event.camera_id, event.track_id), None)
 
         is_vault_entry = event.event_type == EventType.VAULT_ENTRY
         is_vault_exit = event.event_type == EventType.VAULT_EXIT
@@ -715,10 +838,11 @@ class PermanentPersonReIDService:
             if is_vault_entry
             else (LocationStatus.OUTSIDE.value if (is_vault_exit or updated_status == "OUTSIDE") else LocationStatus.UNKNOWN.value)
         )
-        eff_label = label if pid is not None else "UNKNOWN / IDENTITY PENDING"
+        eff_label = label if pid is not None else "UNCERTAIN"
         act_msg = format_activity_message(eff_label, confirmed_act, event.camera_id)
 
         if pid is not None:
+            self._remember(pid, event.camera_id, event.track_id, emb_list)
             now_m = time.monotonic()
             with self._lock:
                 self._track_person_map[(event.camera_id, event.track_id)] = (pid, label, round(float(sim), 4), now_m)
@@ -790,7 +914,7 @@ class PermanentPersonReIDService:
             )
 
         # Schedule short retry window if the captured frame was blurry or clipped (except synthetic flat frames)
-        if (assessment.is_blurry or not assessment.is_full_body) and not assessment.is_synthetic_flat:
+        if self.cross_camera is None and (assessment.is_blurry or not assessment.is_full_body) and not assessment.is_synthetic_flat:
             retry_window = max(0.2, float(self.snapshot_config.retry_window_seconds))
             now_m = time.monotonic()
             with self._lock:
@@ -839,24 +963,40 @@ class PermanentPersonReIDService:
         camera_id: int,
         track_id: int,
         session_id: int | None,
+        event_type: EventType | None = None,
     ) -> tuple[int | None, str, str, float, str, list[float] | None]:
         """Resolve using primary frame first, then aggregate extra buffered frames if uncertain."""
+        if self.cross_camera is not None:
+            match = self.get_person_for_track(camera_id, track_id)
+            pid = match["person_id"] if match else None
+            person = self.person_db.get_person(pid) if pid else None
+            if person:
+                return (pid, person["person_label"], "MATCHED_EXISTING", match["similarity"],
+                        person["current_status"], emb_list)
+            return None, "Unknown", "UNCERTAIN", 0., "UNKNOWN", emb_list
         pid, label, verif, sim, prev = self._resolve_identity(
             emb_list=emb_list,
             features=features,
             camera_id=camera_id,
             track_id=track_id,
             session_id=session_id,
+            event_type=event_type,
         )
-        if verif != "UNKNOWN / PENDING VERIFICATION" or emb_list is None or len(candidates) <= 1:
+        if verif != "UNCERTAIN" or emb_list is None or len(candidates) <= 1:
             return pid, label, verif, sim, prev, emb_list
 
         embs = [np.asarray(emb_list, dtype=np.float32)]
+        votes = []
         extras = [c for c in candidates if c.frame is not chosen_frame][-2:]
         for cand in extras:
-            _, _, ex_emb = self._extract_features_and_embedding(cand.frame, cand.bbox)
+            _, attrs, ex_emb = self._extract_features_and_embedding(cand.frame, cand.bbox)
             if ex_emb is not None:
                 embs.append(np.asarray(ex_emb, dtype=np.float32))
+                if event_type == EventType.VAULT_EXIT:
+                    vote = self._resolve_identity(ex_emb, attrs, camera_id, track_id, session_id, event_type)
+                    votes.append((*vote, ex_emb))
+        if len(votes) == 2 and votes[0][0] is not None and votes[0][0] == votes[1][0]:
+            return max(votes, key=lambda v: v[3])
         if len(embs) <= 1:
             return pid, label, verif, sim, prev, emb_list
 
@@ -871,6 +1011,7 @@ class PermanentPersonReIDService:
             camera_id=camera_id,
             track_id=track_id,
             session_id=session_id,
+            event_type=event_type,
         )
         return pid2, label2, verif2, sim2, prev2, fused
 
@@ -889,7 +1030,7 @@ class PermanentPersonReIDService:
             if dst is not None:
                 dst.last_activity_status = ActivityStatus.PENDING_VERIFICATION.value
         pid = mapped[0] if mapped else None
-        label = mapped[1] if mapped else "UNKNOWN / IDENTITY PENDING"
+        label = mapped[1] if mapped else "UNCERTAIN"
         msg = format_activity_message(label, ActivityStatus.PENDING_VERIFICATION.value, camera_id)
         if reason:
             msg = f"{msg} ({reason})"
@@ -944,7 +1085,8 @@ class PermanentPersonReIDService:
         updated_status = pending.updated_vault_status
 
         # If previously unknown/uncertain due to blur, re-attempt identity resolution with sharp frame
-        if pid is None and emb_list is not None:
+        # A later image can improve exit media but cannot close a visit independently.
+        if pid is None and emb_list is not None and pending.event_type != EventType.VAULT_EXIT:
             resolved_pid, resolved_label, resolved_status, resolved_sim, prev_status = self._resolve_identity(
                 emb_list=emb_list,
                 features=features,
@@ -1061,6 +1203,12 @@ class PermanentPersonReIDService:
         run_id: int | None = None,
     ) -> ReIDOutcome | None:
         """Immediately capture a detection snapshot, store in Person DB, and bind to session/track."""
+        if self.cross_camera is not None:
+            match = self.get_person_for_track(camera_id, track_id)
+            if match and session:
+                with self._lock:
+                    self._session_person_map[session.id] = match["person_id"], match["person_label"]
+            return None
         if frame_bgr is None or bbox is None:
             return None
         person = TrackedPerson(
@@ -1113,14 +1261,30 @@ class PermanentPersonReIDService:
             min_blur_variance=self.snapshot_config.min_blur_variance,
             keypoints=person.keypoints,
         )
-        min_det_frames = max(1, int(getattr(self.ai_config, "detect_snap_min_frames", 4)))
+        min_det_frames = max(5 if self.cross_camera else 1, int(getattr(self.ai_config, "detect_snap_min_frames", 4)))
         with self._lock:
             dst = self._detect_states.get((camera_id, int(person.track_id)))
             frames_seen = dst.frames_seen if dst is not None else min_det_frames
         if not force_capture and not is_recheck and assessment.is_blurry and frames_seen < (min_det_frames + 2):
             return None
 
-        seg, features, emb_list = self._extract_features_and_embedding(frame_bgr, person.bbox)
+        # Reuse this frame's segmented crop. Re-running YOLO on the full scene here
+        # can select a different person and delays the next doorway observation.
+        if self.cross_camera is not None:
+            evidence = self.verified_samples.get(camera_id, {}).get(person.track_id)
+            sample = evidence[2] if evidence else None
+            if sample is None or sample.captured != now_dt:
+                return None
+            features = sample.attributes
+            emb_list = sample.encoded[0].tolist()
+            mask_crop = sample.mask
+            iso_to_save = np.dstack((sample.image, mask_crop))
+            seg_status = "SEGMENTED"
+        else:
+            seg, features, emb_list = self._extract_features_and_embedding(frame_bgr, person.bbox)
+            iso_to_save = seg.isolated_rgba if seg.isolated_rgba is not None else seg.isolated_crop_bgr
+            mask_crop = seg.mask_crop
+            seg_status = seg.status
         if emb_list is None:
             return None
 
@@ -1148,18 +1312,17 @@ class PermanentPersonReIDService:
         if (
             not force_capture
             and not is_recheck
-            and verif_status.startswith("UNKNOWN")
+            and verif_status == "UNCERTAIN"
             and frames_seen < (min_det_frames + 2)
         ):
             return None
 
         ts_slug = now_dt.strftime("%H%M%S_%f")[:-3]
-        iso_to_save = seg.isolated_rgba if seg.isolated_rgba is not None else seg.isolated_crop_bgr
         assets = self.snapshot_manager.save_identity_assets(
             event_id=0,
             timestamp=now_dt,
             isolated_image=iso_to_save,
-            mask_crop=seg.mask_crop,
+            mask_crop=mask_crop,
             best_frame=frame_bgr,
             prefix=f"det_c{camera_id}_t{person.track_id}_{ts_slug}",
         )
@@ -1221,10 +1384,11 @@ class PermanentPersonReIDService:
             if det_snap_path:
                 dst.last_snapshot_path = det_snap_path
             resolved_after_unknown = bool(
-                prev_verif.startswith("UNKNOWN") and pid is not None and verif_status == "MATCHED_EXISTING"
+                prev_verif == "UNCERTAIN" and pid is not None and verif_status == "MATCHED_EXISTING"
             )
             if pid is not None:
                 self._track_person_map[dkey] = (pid, label, round(float(sim), 4), now_m)
+                self._remember(pid, camera_id, person.track_id, emb_list)
                 if session_id is not None:
                     self._session_person_map[session_id] = (pid, label)
             should_log_report = (not dst.report_logged) or resolved_after_unknown
@@ -1263,7 +1427,7 @@ class PermanentPersonReIDService:
                 snapshot_path=det_snap_path,
                 mask_path=assets["mask_path"],
                 isolated_image_path=assets["isolated_image_path"],
-                segmentation_status=seg.status,
+                segmentation_status=seg_status,
                 appearance_similarity=sim,
                 identity_verification_status=verif_status,
                 previous_vault_status=prev_status,
@@ -1281,7 +1445,7 @@ class PermanentPersonReIDService:
             similarity=sim,
             previous_vault_status=prev_status,
             updated_vault_status=updated_status,
-            segmentation_status=seg.status,
+            segmentation_status=seg_status,
             snapshot_path=det_snap_path,
             mask_path=assets["mask_path"],
             isolated_image_path=assets["isolated_image_path"],

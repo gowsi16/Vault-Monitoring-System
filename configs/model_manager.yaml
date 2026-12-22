@@ -1,0 +1,22 @@
+# Applied to both cameras. Thresholds inherited from the existing gallery.
+detector: yolo11n-seg.onnx
+reid: osnet_x0_5.onnx
+provider: CPU
+threads: 2
+resolution: 416
+confidence: 0.45
+person_class: 0
+masks: true
+fps: 6.0
+height: 256
+width: 128
+normalization: imagenet
+extract: true
+reid_every: 2
+similarity: 0.84
+margin: 0.07
+novel: 0.58
+observations: 3
+confirm_seconds: 8.0
+references: 5
+unknown: Unknown

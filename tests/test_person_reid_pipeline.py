@@ -250,7 +250,7 @@ def test_entry_exit_reentry_new_person_and_uncertain_identity(tmp_path) -> None:
     out5 = reid.process_confirmed_event(ev5, f_p1, bbox)
     assert out5 is not None
     assert out5.permanent_person_id is None
-    assert out5.verification_status == "UNKNOWN / PENDING VERIFICATION"
+    assert out5.verification_status == "UNCERTAIN"
     assert len(person_db.list_persons()) == 2  # Never falsely adds Person 3 or assigns wrong Person
 
     # Admin resolves pending report manually to Person 2

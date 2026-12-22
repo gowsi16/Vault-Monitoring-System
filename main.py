@@ -37,10 +37,16 @@ def main() -> int:
     _configure_logging(cfg.paths.logs_dir)
 
     coordinator = VaultSystemCoordinator(config=cfg)
+    coordinator.enable_cross_camera_identity()
+    from vault_monitor.model_manager.manager import ModelManager
+    coordinator.model_manager = ModelManager(coordinator)
 
     if args.headless:
         app = create_app(coordinator=coordinator, auto_start_workers=True)
-        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        try:
+            uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        finally:
+            coordinator.model_manager.close()
         return 0
 
     # Desktop mode: run FastAPI in background daemon thread + PySide6 UI on main thread
@@ -62,6 +68,7 @@ def main() -> int:
 
     uv_server.should_exit = True
     coordinator.stop()
+    coordinator.model_manager.close()
     return exit_code
 
 

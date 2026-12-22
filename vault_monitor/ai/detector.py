@@ -39,7 +39,7 @@ def _bbox_iou(box_a: tuple[float, float, float, float], box_b: tuple[float, floa
 
 
 class HumanDetectionEngine:
-    """Loads pre-trained YOLO detection and pose models for human-only detection with CPU/CUDA support."""
+    """RF-DETR person detector with the legacy YOLO path retained as a safe fallback."""
 
     def __init__(self, ai_config: AIConfig, models_dir: Path) -> None:
         self.config = ai_config
@@ -47,11 +47,20 @@ class HumanDetectionEngine:
         self._lock = threading.Lock()
         self._predict_lock = threading.Lock()
         self._det_model: Any = None
+        self._backend: str = ""
         self._pose_model: Any = None
         self._active_device: str = detect_compute_device(ai_config.device)
         self._loaded: bool = False
         self._load_error: str = ""
         self._same_pose_model: bool = False
+
+    @property
+    def active_model(self) -> str:
+        if not self._loaded:
+            return "Waiting for model"
+        if self._backend == "rf_detr":
+            return type(self._det_model).__name__
+        return self.config.detection_model
 
     @property
     def active_device(self) -> str:
@@ -79,8 +88,6 @@ class HumanDetectionEngine:
             if self._loaded and not force:
                 return True
             try:
-                from ultralytics import YOLO
-
                 self._active_device = detect_compute_device(self.config.device)
                 if self._active_device == "cpu":
                     try:
@@ -89,6 +96,34 @@ class HumanDetectionEngine:
                         torch.set_num_threads(max(2, min(6, (os.cpu_count() or 4) // 2)))
                     except Exception:
                         pass
+                # RF-DETR's COCO checkpoints are downloaded/cached by the package.
+                # Keep construction lazy so installations without rfdetr still start.
+                if str(getattr(self.config, "detector_backend", "rf_detr")).lower() in {"rf_detr", "rfdetr"}:
+                    try:
+                        # The default ~/.cache location is not writable in some
+                        # managed Windows deployments. Keep pretrained weights
+                        # inside the application's existing models directory.
+                        os.environ.setdefault("RF_HOME", str(self.models_dir / "rf_detr"))
+                        import rfdetr
+                        constructors = {
+                                "nano": "RFDETRNano", "small": "RFDETRSmall", "medium": "RFDETRMedium",
+                                "large": "RFDETRLarge", "2xlarge": "RFDETR2XLarge",
+                        }
+                        size = str(getattr(self.config, "rf_detr_model_size", "nano")).lower()
+                        ctor = getattr(rfdetr, constructors[size])
+                        self._det_model = ctor(device=self._active_device)
+                        self._backend = "rf_detr"
+                        self._pose_model = None
+                        self._same_pose_model = False
+                        self._loaded = True
+                        self._load_error = ""
+                        logger.info("Loaded RF-DETR %s on device=%s", size, self._active_device)
+                        return True
+                    except Exception as exc:
+                        logger.warning("RF-DETR unavailable; falling back to YOLO: %s", exc)
+                        self._load_error = f"RF-DETR: {exc}"
+
+                from ultralytics import YOLO
                 det_path = self._resolve_model_path(self.config.detection_model)
                 pose_path = self._resolve_model_path(self.config.pose_model)
 
@@ -99,6 +134,7 @@ class HumanDetectionEngine:
                 )
 
                 self._det_model = YOLO(det_path)
+                self._backend = "yolo"
                 if self.config.use_pose_for_full_body:
                     if self._same_pose_model:
                         self._pose_model = self._det_model
@@ -131,6 +167,8 @@ class HumanDetectionEngine:
                 or new_config.pose_model != self.config.pose_model
                 or new_config.device != self.config.device
                 or new_config.use_pose_for_full_body != self.config.use_pose_for_full_body
+                or getattr(new_config, "detector_backend", "rf_detr") != getattr(self.config, "detector_backend", "rf_detr")
+                or getattr(new_config, "rf_detr_model_size", "nano") != getattr(self.config, "rf_detr_model_size", "nano")
             )
             self.config = new_config
             if changed:
@@ -159,6 +197,27 @@ class HumanDetectionEngine:
 
         if det_model is None:
             return []
+
+        if self._backend == "rf_detr":
+            try:
+                with self._predict_lock:
+                    # OpenCV supplies BGR frames; RF-DETR's public API expects RGB.
+                    result = det_model.predict(frame[:, :, ::-1].copy(), threshold=conf)
+                boxes = np.asarray(getattr(result, "xyxy", []))
+                scores = np.asarray(getattr(result, "confidence", []))
+                classes = np.asarray(getattr(result, "class_id", []))
+                detections = []
+                for box, score, cls_id in zip(boxes, scores, classes):
+                    # Pretrained RF-DETR uses COCO category 1. ByteTrack expects 0.
+                    if int(cls_id) != 1 or float(score) < conf or len(box) < 4:
+                        continue
+                    detections.append(PersonDetection(
+                        bbox=tuple(float(v) for v in box[:4]), confidence=float(score), class_id=0
+                    ))
+                return detections
+            except Exception as exc:
+                logger.exception("RF-DETR inference failed: %s", exc)
+                return []
 
         try:
             with self._predict_lock:
