@@ -23,3 +23,6 @@ Thumbs.db
 .idea/
 *.tmp
 *.bak
+
+# Auto-downloaded RF-DETR model weights
+models/rf_detr/
