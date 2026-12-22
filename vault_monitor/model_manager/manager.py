@@ -141,7 +141,7 @@ class Bundle:
         self.last_error = ""
         self.metrics = {}
         self.local = threading.local()
-        self.counts = {1:0,2:0}
+        self.counts = {i: 0 for i in range(1, 6)}
         for kind in ("detector","reid"):
             if kind=="reid" and not c.extract:
                 continue
@@ -187,7 +187,7 @@ class Bundle:
 
     def track(self, camera, frame):
         self.local.camera = camera
-        self.counts[camera]+=1
+        self.counts[camera] = self.counts.get(camera, 0) + 1
         self.local.skip = (self.counts[camera]-1)%self.cfg.reid_every != 0
         start = time.perf_counter()
         self.local.frame = frame
@@ -317,6 +317,9 @@ class ModelManager:
                 previous_gallery = s.person_reid.cross_camera
                 s.person_reid.cross_camera = gallery
                 for worker in s.workers.values():
+                    for engine in (worker.outside_line_engine, worker.inside_line_engine):
+                        if engine:
+                            engine.segmentation_engine = segment
                     worker.bundle = candidate
                     worker.set_inference_fps(candidate.cfg.fps if candidate else s.config.ai.inference_fps)
                 if old:

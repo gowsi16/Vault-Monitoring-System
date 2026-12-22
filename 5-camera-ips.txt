@@ -1,0 +1,9 @@
+rtsp://admin:admin123@192.168.29.214:554/cam/realmonitor?channel=1&subtype=0
+
+rtsp://admin:admin%4004@192.168.29.215:554/cam/realmonitor?channel=1&subtype=0
+
+rtsp://admin:admin123@192.168.29.223:554/cam/realmonitor?channel=1&subtype=0
+
+rtsp://admin:Admin@123@192.168.29.218:554/cam/realmonitor?channel=1&subtype=0
+
+rtsp://admin:Admin@123@192.168.29.219:554/cam/realmonitor?channel=1&subtype=0

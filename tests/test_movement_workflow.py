@@ -447,18 +447,24 @@ def test_ui_and_api_activity_integration(tmp_path) -> None:
         assert win.dashboard_view.live_movement_list.count() >= 1
         assert "Person 1" in win.dashboard_view.live_movement_list.item(0).text()
 
-        win.snapshots_view.refresh_gallery()
-        win.snapshots_view.open_person_profile(1)
-        assert win.snapshots_view.activity_timeline_table.rowCount() >= 1
-        assert "INSIDE" in win.snapshots_view.detail_title_lbl.text()
+        from vault_monitor.ui.views.snapshots_view import SnapshotsView
+        from vault_monitor.ui.views.reports_view import ReportsView
+        snap_view = SnapshotsView(coord)
+        snap_view.refresh_gallery()
+        snap_view.open_person_profile(1)
+        assert snap_view.activity_timeline_table.rowCount() >= 1
+        assert "INSIDE" in snap_view.detail_title_lbl.text()
+        snap_view.close()
 
-        win.reports_view.refresh_data()
+        rep_view = ReportsView(coord)
+        rep_view.refresh_data()
         # Only confirmed Entry/Exit records in Final Event Report
-        row_cnt = win.reports_view.identity_report_table.rowCount()
+        row_cnt = rep_view.identity_report_table.rowCount()
         assert row_cnt >= 1
         for r in range(row_cnt):
-            ev_t = win.reports_view.identity_report_table.item(r, 3).text()
+            ev_t = rep_view.identity_report_table.item(r, 3).text()
             assert ev_t in {"VAULT ENTRY", "VAULT EXIT", "OUTSIDE ENTRY", "OUTSIDE EXIT"}
+        rep_view.close()
     finally:
         win.close()
         app_qt.processEvents()

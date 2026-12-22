@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
 
 from vault_monitor.pipeline.coordinator import VaultSystemCoordinator
+from vault_monitor.ui.branding import APP_NAME, APP_SUBTITLE
 
 
 class RFIDView(QWidget):
@@ -29,18 +30,18 @@ class RFIDView(QWidget):
         lay.setSpacing(12)
         lay.setAlignment(Qt.AlignCenter)
 
-        title = QLabel("RFID Integration – Coming Soon")
+        title = QLabel(f"{APP_NAME} — RFID Integration (Coming Soon)")
         title.setAlignment(Qt.AlignCenter)
-        title.setStyleSheet("font-size: 22px; font-weight: 700; color: #58a6ff;")
+        title.setStyleSheet("font-size: 20px; font-weight: 700; color: #17243A;")
 
         subtitle = QLabel(
-            "RFID verification is optional in the current monitoring phase.\n"
+            f"{APP_SUBTITLE} — Optional Hardware Access Verification.\n"
             "Core camera monitoring, polygon arrival detection, directional line crossing, "
             "snapshot capture, and session stay-duration tracking operate independently."
         )
         subtitle.setAlignment(Qt.AlignCenter)
         subtitle.setWordWrap(True)
-        subtitle.setStyleSheet("color: #8b949e; font-size: 13px; line-height: 1.4;")
+        subtitle.setStyleSheet("color: #64748B; font-size: 13px; line-height: 1.4;")
 
         lay.addWidget(title)
         lay.addWidget(subtitle)

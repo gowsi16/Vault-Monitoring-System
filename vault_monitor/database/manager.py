@@ -18,7 +18,9 @@ from vault_monitor.models.schemas import (
     Camera2LinesSchema,
     CameraConfigIn,
     CameraConfigOut,
+    CameraConnectionLogOut,
     CameraRole,
+    CameraTamperingEventOut,
     EventOut,
     EventStatus,
     EventType,
@@ -28,10 +30,13 @@ from vault_monitor.models.schemas import (
     RFIDCardIn,
     RFIDVerificationStatus,
     ROIConfigSchema,
+    ROIZoneItem,
     SessionOut,
     SessionStatus,
     SnapshotOut,
+    SuspiciousActivityEventOut,
     VirtualLineSchema,
+    map_run_display_status,
 )
 from vault_monitor.security import (
     CredentialCipher,
@@ -42,13 +47,16 @@ from vault_monitor.security import (
 from .db import (
     AlertModel,
     ApplicationSettingModel,
+    CameraConnectionLogModel,
     CameraModel,
+    CameraTamperingEventModel,
     MonitoringRunModel,
     MonitoringSessionModel,
     PersonEventModel,
     RFIDCardModel,
     RFIDEventModel,
     ROIConfigurationModel,
+    SecurityEventModel,
     SnapshotModel,
     create_db_session_factory,
 )
@@ -99,16 +107,18 @@ class DatabaseManager:
     def _seed_defaults(self) -> None:
         with self._lock, self._session() as db:
             defaults = [
-                (1, "Camera 1 - Outside Room", CameraRole.OUTSIDE_ROOM.value, "POLYGON"),
-                (2, "Camera 2 - Inside Vault Room", CameraRole.VAULT_ROOM.value, "DUAL_LINES"),
+                (1, "Camera 01 - Outside Room", CameraRole.OUTSIDE_ROOM.value, "Vault Outside Approach", "POLYGON"),
+                (2, "Camera 02 - Inside Vault Room", CameraRole.VAULT_ROOM.value, "Inside Vault Interior", "DUAL_LINES"),
             ]
-            for cam_id, name, role, roi_type in defaults:
+            for cam_id, name, role, location, roi_type in defaults:
                 if db.get(CameraModel, cam_id) is None:
                     db.add(
                         CameraModel(
                             id=cam_id,
                             name=name,
                             role=role,
+                            location=location,
+                            camera_type="RTSP IP Camera",
                             ip_address="",
                             rtsp_url="",
                             username_enc="",
@@ -117,6 +127,7 @@ class DatabaseManager:
                             resolution_height=720,
                             fps=15,
                             connection_timeout_sec=5.0,
+                            reconnect_interval_sec=3.0,
                             enabled=True,
                         )
                     )
@@ -126,6 +137,7 @@ class DatabaseManager:
                             camera_id=cam_id,
                             roi_type=roi_type,
                             polygon_points_json="[]",
+                            zones_json="[]",
                             entry_line_json="",
                             exit_line_json="",
                             entry_direction_dx=0.0,
@@ -139,9 +151,76 @@ class DatabaseManager:
 
     # ---------- Cameras ----------
 
-    def get_cameras(self) -> list[CameraConfigOut]:
+    def get_configured_camera_count(self) -> int:
+        val = self.get_setting("camera_count", None)
+        if val is None:
+            return 2
+        try:
+            return max(1, min(64, int(val)))
+        except Exception:
+            return 2
+
+    def set_configured_camera_count(self, count: int) -> int:
+        cnt = max(1, min(64, int(count)))
+        self.ensure_cameras_up_to(cnt)
+        self.set_setting("camera_count", cnt)
+        return cnt
+
+    def ensure_cameras_up_to(self, count: int) -> None:
+        cnt = max(1, min(64, int(count)))
         with self._lock, self._session() as db:
-            rows = db.query(CameraModel).order_by(CameraModel.id).all()
+            for cam_id in range(1, cnt + 1):
+                if db.get(CameraModel, cam_id) is None:
+                    if cam_id == 1:
+                        role, loc, rtype = CameraRole.OUTSIDE_ROOM.value, "Outside Room", "POLYGON"
+                    elif cam_id == 2:
+                        role, loc, rtype = CameraRole.VAULT_ROOM.value, "Inside Vault Room", "DUAL_LINES"
+                    else:
+                        role, loc, rtype = CameraRole.GENERAL_MONITORING.value, f"Security Zone {cam_id:02d}", "COMBINED"
+                    db.add(
+                        CameraModel(
+                            id=cam_id,
+                            name=f"Camera {cam_id:02d}",
+                            role=role,
+                            location=loc,
+                            camera_type="RTSP IP Camera",
+                            ip_address="",
+                            rtsp_url="",
+                            username_enc="",
+                            password_enc="",
+                            resolution_width=1280,
+                            resolution_height=720,
+                            fps=15,
+                            connection_timeout_sec=5.0,
+                            reconnect_interval_sec=3.0,
+                            enabled=True,
+                        )
+                    )
+                if db.get(ROIConfigurationModel, cam_id) is None:
+                    db.add(
+                        ROIConfigurationModel(
+                            camera_id=cam_id,
+                            roi_type="COMBINED",
+                            polygon_points_json="[]",
+                            zones_json="[]",
+                            entry_line_json="",
+                            exit_line_json="",
+                            entry_direction_dx=0.0,
+                            entry_direction_dy=1.0,
+                            locked=False,
+                            reference_width=1280,
+                            reference_height=720,
+                        )
+                    )
+            db.commit()
+
+    def get_cameras(self, only_configured: bool = False) -> list[CameraConfigOut]:
+        with self._lock, self._session() as db:
+            q = db.query(CameraModel).order_by(CameraModel.id)
+            if only_configured:
+                cnt = self.get_configured_camera_count()
+                q = q.filter(CameraModel.id <= cnt)
+            rows = q.all()
             return [self._camera_to_out(row) for row in rows]
 
     def get_camera(self, camera_id: int) -> CameraConfigOut | None:
@@ -166,6 +245,8 @@ class DatabaseManager:
                 "id": row.id,
                 "name": row.name,
                 "role": CameraRole(row.role),
+                "location": getattr(row, "location", "") or "",
+                "camera_type": getattr(row, "camera_type", "RTSP IP Camera") or "RTSP IP Camera",
                 "ip_address": row.ip_address,
                 "rtsp_url": full_url,
                 "rtsp_url_masked": mask_rtsp_url(full_url),
@@ -173,6 +254,7 @@ class DatabaseManager:
                 "resolution_height": row.resolution_height,
                 "fps": row.fps,
                 "connection_timeout_sec": row.connection_timeout_sec,
+                "reconnect_interval_sec": float(getattr(row, "reconnect_interval_sec", 3.0) or 3.0),
                 "enabled": row.enabled,
             }
 
@@ -189,6 +271,8 @@ class DatabaseManager:
 
             row.name = cfg.name.strip()
             row.role = cfg.role.value
+            row.location = (cfg.location or "").strip()
+            row.camera_type = (cfg.camera_type or "RTSP IP Camera").strip()
             row.ip_address = cfg.ip_address.strip()
             row.rtsp_url = clean_url
             row.username_enc = self.cipher.encrypt(eff_user)
@@ -200,6 +284,7 @@ class DatabaseManager:
             row.resolution_height = cfg.resolution_height
             row.fps = cfg.fps
             row.connection_timeout_sec = cfg.connection_timeout_sec
+            row.reconnect_interval_sec = float(getattr(cfg, "reconnect_interval_sec", 3.0) or 3.0)
             row.enabled = cfg.enabled
             row.updated_at = datetime.utcnow()
             db.commit()
@@ -214,6 +299,8 @@ class DatabaseManager:
             id=row.id,
             name=row.name,
             role=CameraRole(row.role),
+            location=getattr(row, "location", "") or "",
+            camera_type=getattr(row, "camera_type", "RTSP IP Camera") or "RTSP IP Camera",
             ip_address=row.ip_address,
             rtsp_url_masked=mask_rtsp_url(full_url),
             username=username,
@@ -222,6 +309,7 @@ class DatabaseManager:
             resolution_height=row.resolution_height,
             fps=row.fps,
             connection_timeout_sec=row.connection_timeout_sec,
+            reconnect_interval_sec=float(getattr(row, "reconnect_interval_sec", 3.0) or 3.0),
             enabled=row.enabled,
         )
 
@@ -243,12 +331,15 @@ class DatabaseManager:
             exit_line = VirtualLineSchema(**json.loads(row.exit_line_json)) if row.exit_line_json else None
             outer_line = VirtualLineSchema(**json.loads(row.outer_line_json)) if getattr(row, "outer_line_json", "") else None
             inner_line = VirtualLineSchema(**json.loads(row.inner_line_json)) if getattr(row, "inner_line_json", "") else None
+            raw_zones = json.loads(getattr(row, "zones_json", "[]") or "[]")
+            zones = [ROIZoneItem(**z) for z in raw_zones]
             return ROIConfigSchema(
                 camera_id=row.camera_id,
                 roi_type=row.roi_type,
                 polygon_points=pts,
                 inside_region=inside_pts,
                 outside_region=outside_pts,
+                zones=zones,
                 entry_line=entry_line,
                 exit_line=exit_line,
                 outer_line=outer_line,
@@ -277,6 +368,7 @@ class DatabaseManager:
             row.outside_region_json = json.dumps(
                 [{"x": round(p.x, 6), "y": round(p.y, 6)} for p in cfg.outside_region]
             )
+            row.zones_json = json.dumps([z.model_dump() for z in getattr(cfg, "zones", [])])
             row.entry_line_json = json.dumps(cfg.entry_line.model_dump()) if cfg.entry_line else ""
             row.exit_line_json = json.dumps(cfg.exit_line.model_dump()) if cfg.exit_line else ""
             row.outer_line_json = json.dumps(cfg.outer_line.model_dump()) if cfg.outer_line else ""
@@ -562,6 +654,14 @@ class DatabaseManager:
                 "vault_entries_today": entries,
                 "vault_exits_today": exits,
             }
+
+    def save_general_snapshot(self, run, camera, name, timestamp, path, confidence):
+        with self._lock, self._session() as db:
+            db.add(SnapshotModel(run_id=run, camera_id=camera, camera_name=name, track_id=0,
+                                 event_type=EventType.GENERAL_DETECTION.value,
+                                 event_date=timestamp.strftime("%Y-%m-%d"), timestamp=timestamp,
+                                 file_path=path, confidence=confidence))
+            db.commit()
 
     def list_snapshots(
         self,
@@ -863,6 +963,8 @@ class DatabaseManager:
             employee_name=row.employee_name,
             rfid_verification_status=RFIDVerificationStatus(row.rfid_verification_status),
             run_id=row.run_id,
+            original_entry_time=getattr(row, "original_entry_time", None),
+            carried_over_from_visit_id=getattr(row, "carried_over_from_visit_id", None),
         )
 
     # ---------- Startup Recovery & Reconciliation ----------
@@ -1053,12 +1155,20 @@ class DatabaseManager:
             rows = q.order_by(desc(AlertModel.timestamp), desc(AlertModel.id)).limit(limit).all()
             return [self._alert_to_out(r) for r in rows]
 
+    def active_alert_count(self, run_id):
+        with self._lock, self._session() as db:
+            return db.query(AlertModel).filter_by(run_id=run_id, acknowledged=False).count()
+
     def acknowledge_alert(self, alert_id: int) -> bool:
         with self._lock, self._session() as db:
             row = db.get(AlertModel, alert_id)
             if not row:
                 return False
             row.acknowledged = True
+            if row.security_event_id:
+                event = db.get(SecurityEventModel, row.security_event_id)
+                if event and event.event_status == "New":
+                    event.event_status = "Acknowledged"
             db.commit()
             return True
 
@@ -1076,14 +1186,24 @@ class DatabaseManager:
             track_id=row.track_id,
             rfid_tag_id=row.rfid_tag_id,
             acknowledged=row.acknowledged,
+            security_event_id=row.security_event_id,
             run_id=row.run_id,
         )
 
     # ---------- Monitoring Runs (Separate Start/Stop Operator Sessions) ----------
 
+    @staticmethod
+    def _parse_json(raw: str | None, fallback: Any) -> Any:
+        if not raw:
+            return fallback
+        try:
+            return json.loads(raw)
+        except Exception:
+            return fallback
+
     def _compute_run_counts(self, db: Session, run_id: int) -> dict[str, int]:
         rows = (
-            db.query(PersonEventModel.event_type)
+            db.query(PersonEventModel.event_type, PersonEventModel.track_id)
             .filter(
                 PersonEventModel.run_id == run_id,
                 PersonEventModel.event_status == EventStatus.CONFIRMED.value,
@@ -1091,7 +1211,9 @@ class DatabaseManager:
             .all()
         )
         arr = out_in = out_out = v_in = v_out = 0
-        for (etype,) in rows:
+        observed_tracks: set[int] = set()
+        for etype, tid in rows:
+            observed_tracks.add(int(tid))
             norm = _normalize_event_type(etype)
             if norm == EventType.OUTSIDE_ARRIVAL:
                 arr += 1
@@ -1103,16 +1225,26 @@ class DatabaseManager:
                 v_in += 1
             elif norm == EventType.VAULT_EXIT:
                 v_out += 1
-        inside = (
+        sessions_in_run = (
             db.query(MonitoringSessionModel)
-            .filter(
-                MonitoringSessionModel.run_id == run_id,
-                MonitoringSessionModel.status.in_(
-                    [SessionStatus.INSIDE.value, SessionStatus.INCOMPLETE.value, SessionStatus.FLAGGED.value]
-                ),
-            )
-            .count()
+            .filter(MonitoringSessionModel.run_id == run_id)
+            .all()
         )
+        inside = sum(
+            1
+            for s in sessions_in_run
+            if s.status in (SessionStatus.INSIDE.value, SessionStatus.INCOMPLETE.value, SessionStatus.FLAGGED.value)
+            and s.exit_time is None
+        )
+        observed_people: set[str] = set()
+        for s in sessions_in_run:
+            if s.permanent_person_id:
+                observed_people.add(f"P{s.permanent_person_id}")
+            else:
+                observed_people.add(f"T{s.track_id}")
+        total_observed = max(len(observed_people), len(observed_tracks))
+        tampering_cnt = db.query(CameraTamperingEventModel).filter(CameraTamperingEventModel.run_id == run_id).count()
+        suspicious_cnt = db.query(SecurityEventModel).filter(SecurityEventModel.run_id == run_id).count()
         return {
             "outside_arrivals_count": arr,
             "outside_entries_count": out_in,
@@ -1120,25 +1252,46 @@ class DatabaseManager:
             "vault_entries_count": v_in,
             "vault_exits_count": v_out,
             "inside_count": inside,
+            "total_people_observed": total_observed,
+            "tampering_events_count": tampering_cnt,
+            "suspicious_events_count": suspicious_cnt,
         }
 
     def _run_to_out(self, db: Session, row: MonitoringRunModel) -> MonitoringRunOut:
-        if row.status == "RUNNING":
+        code = getattr(row, "session_code", "") or f"SESS-{row.id:04d}"
+        cam_init = self._parse_json(getattr(row, "camera_init_summary_json", "[]"), [])
+        pipe_init = self._parse_json(getattr(row, "pipeline_init_summary_json", "{}"), {})
+        occ_ver = getattr(row, "occupancy_verification_status", "") or "Verified"
+        init_occ = int(getattr(row, "initial_occupancy_count", 0) or 0)
+        rec_st = getattr(row, "recovery_status", "") or ""
+        disp_st = map_run_display_status(row.status)
+        if row.status in ("RUNNING", "INITIALIZING", "STOPPING"):
             c = self._compute_run_counts(db, row.id)
             dur = max(0.0, (datetime.utcnow() - row.started_at).total_seconds())
             return MonitoringRunOut(
                 id=row.id,
+                session_code=code,
                 name=row.name,
                 started_at=row.started_at,
                 stopped_at=row.stopped_at,
                 duration_seconds=dur,
                 status=row.status,
+                display_status=disp_st,
                 outside_arrivals_count=c["outside_arrivals_count"],
                 outside_entries_count=c["outside_entries_count"],
                 outside_exits_count=c["outside_exits_count"],
                 vault_entries_count=c["vault_entries_count"],
                 vault_exits_count=c["vault_exits_count"],
                 inside_count=c["inside_count"],
+                occupancy_verification_status=occ_ver,
+                initial_occupancy_count=init_occ,
+                final_occupancy_count=c["inside_count"],
+                total_people_observed=c["total_people_observed"],
+                tampering_events_count=c["tampering_events_count"],
+                suspicious_events_count=c["suspicious_events_count"],
+                camera_init_summary=cam_init,
+                pipeline_init_summary=pipe_init,
+                recovery_status=rec_st,
                 notes=row.notes or "",
             )
         inside_rem = (
@@ -1151,42 +1304,137 @@ class DatabaseManager:
             )
             .count()
         )
+        final_occ = int(getattr(row, "final_occupancy_count", inside_rem) or inside_rem)
         return MonitoringRunOut(
             id=row.id,
+            session_code=code,
             name=row.name,
             started_at=row.started_at,
             stopped_at=row.stopped_at,
             duration_seconds=row.duration_seconds,
             status=row.status,
+            display_status=disp_st,
             outside_arrivals_count=row.outside_arrivals_count,
             outside_entries_count=row.outside_entries_count,
             outside_exits_count=row.outside_exits_count,
             vault_entries_count=row.vault_entries_count,
             vault_exits_count=row.vault_exits_count,
             inside_count=inside_rem,
+            occupancy_verification_status=occ_ver,
+            initial_occupancy_count=init_occ,
+            final_occupancy_count=final_occ,
+            total_people_observed=int(getattr(row, "total_people_observed", 0) or 0),
+            tampering_events_count=int(getattr(row, "tampering_events_count", 0) or 0),
+            suspicious_events_count=int(getattr(row, "suspicious_events_count", 0) or 0),
+            camera_init_summary=cam_init,
+            pipeline_init_summary=pipe_init,
+            recovery_status=rec_st,
             notes=row.notes or "",
         )
 
-    def start_monitoring_run(self, name: str | None = None, started_at: datetime | None = None) -> MonitoringRunOut:
+    def begin_initializing_run(
+        self,
+        name: str | None = None,
+        started_at: datetime | None = None,
+    ) -> MonitoringRunOut:
+        """Step 1 of Session Start: transactionally create a unique INITIALIZING session."""
         with self._lock, self._session() as db:
             ts = started_at or datetime.utcnow()
-            # Ensure no previous run remains RUNNING — never merge runs
-            running = db.query(MonitoringRunModel).filter(MonitoringRunModel.status == "RUNNING").all()
+            running = (
+                db.query(MonitoringRunModel)
+                .filter(MonitoringRunModel.status.in_(["RUNNING", "INITIALIZING"]))
+                .all()
+            )
             for old in running:
                 self._finalize_run_row(db, old, stopped_at=ts, note="Closed cleanly before starting new session")
 
             row = MonitoringRunModel(
                 name=(name or "Session").strip() or "Session",
                 started_at=ts,
-                status="RUNNING",
+                status="INITIALIZING",
+                occupancy_verification_status="Verifying...",
             )
             db.add(row)
             db.flush()
+            row.session_code = f"SESS-{row.id:04d}"
             if not name:
                 row.name = f"Session #{row.id}"
             db.commit()
             db.refresh(row)
             return self._run_to_out(db, row)
+
+    def activate_monitoring_run(
+        self,
+        run_id: int,
+        *,
+        camera_init_summary: list[dict[str, Any]] | None = None,
+        pipeline_init_summary: dict[str, Any] | None = None,
+        occupancy_verification_status: str = "Verified",
+        initial_occupancy_count: int = 0,
+    ) -> MonitoringRunOut | None:
+        """Step 6 of Session Start: mark session Active after initialization passes."""
+        with self._lock, self._session() as db:
+            row = db.get(MonitoringRunModel, run_id)
+            if not row:
+                return None
+            row.status = "RUNNING"
+            row.occupancy_verification_status = occupancy_verification_status
+            row.initial_occupancy_count = int(initial_occupancy_count)
+            if camera_init_summary is not None:
+                row.camera_init_summary_json = json.dumps(camera_init_summary)
+            if pipeline_init_summary is not None:
+                row.pipeline_init_summary_json = json.dumps(pipeline_init_summary)
+            db.commit()
+            db.refresh(row)
+            return self._run_to_out(db, row)
+
+    def fail_monitoring_run_init(
+        self,
+        run_id: int,
+        reason: str,
+        *,
+        camera_init_summary: list[dict[str, Any]] | None = None,
+        pipeline_init_summary: dict[str, Any] | None = None,
+    ) -> MonitoringRunOut | None:
+        with self._lock, self._session() as db:
+            row = db.get(MonitoringRunModel, run_id)
+            if not row:
+                return None
+            now = datetime.utcnow()
+            row.status = "FAILED"
+            row.stopped_at = now
+            row.duration_seconds = max(0.0, (now - row.started_at).total_seconds())
+            row.occupancy_verification_status = "Initialization Failed"
+            if camera_init_summary is not None:
+                row.camera_init_summary_json = json.dumps(camera_init_summary)
+            if pipeline_init_summary is not None:
+                row.pipeline_init_summary_json = json.dumps(pipeline_init_summary)
+            if reason:
+                row.notes = f"{row.notes} | {reason}".strip(" |")
+            db.commit()
+            db.refresh(row)
+            return self._run_to_out(db, row)
+
+    def set_run_occupancy_verification(
+        self,
+        run_id: int,
+        verification_status: str,
+        initial_occupancy_count: int | None = None,
+    ) -> MonitoringRunOut | None:
+        with self._lock, self._session() as db:
+            row = db.get(MonitoringRunModel, run_id)
+            if not row:
+                return None
+            row.occupancy_verification_status = verification_status
+            if initial_occupancy_count is not None:
+                row.initial_occupancy_count = int(initial_occupancy_count)
+            db.commit()
+            db.refresh(row)
+            return self._run_to_out(db, row)
+
+    def start_monitoring_run(self, name: str | None = None, started_at: datetime | None = None) -> MonitoringRunOut:
+        run = self.begin_initializing_run(name=name, started_at=started_at)
+        return self.activate_monitoring_run(run.id) or run
 
     def _finalize_run_row(
         self,
@@ -1194,19 +1442,22 @@ class DatabaseManager:
         row: MonitoringRunModel,
         stopped_at: datetime,
         note: str = "",
+        target_status: str = "STOPPED",
     ) -> None:
         c = self._compute_run_counts(db, row.id)
         row.stopped_at = stopped_at
         row.duration_seconds = max(0.0, (stopped_at - row.started_at).total_seconds())
-        row.status = "STOPPED"
+        row.status = target_status
         row.outside_arrivals_count = c["outside_arrivals_count"]
         row.outside_entries_count = c["outside_entries_count"]
         row.outside_exits_count = c["outside_exits_count"]
         row.vault_entries_count = c["vault_entries_count"]
         row.vault_exits_count = c["vault_exits_count"]
-        if note:
-            row.notes = f"{row.notes} | {note}".strip(" |")
-        # Mark unexited INSIDE visits inside this run as INCOMPLETE so they stay isolated to this run
+        row.final_occupancy_count = c["inside_count"]
+        row.total_people_observed = c["total_people_observed"]
+        row.tampering_events_count = c["tampering_events_count"]
+        row.suspicious_events_count = c["suspicious_events_count"]
+        # Mark unexited INSIDE visits inside this run as INCOMPLETE so they stay isolated and unresolved
         open_visits = (
             db.query(MonitoringSessionModel)
             .filter(
@@ -1217,7 +1468,15 @@ class DatabaseManager:
         )
         for v in open_visits:
             v.status = SessionStatus.INCOMPLETE.value
-            v.notes = f"{v.notes} | Session stopped before exit".strip(" |")
+            reason = "Session interrupted before exit" if target_status == "INTERRUPTED" else "Session stopped before exit"
+            if reason not in (v.notes or ""):
+                v.notes = f"{v.notes} | {reason}".strip(" |")
+        if c["inside_count"] > 0 and "Verification" not in (row.occupancy_verification_status or ""):
+            row.occupancy_verification_status = f"Unresolved ({c['inside_count']} Inside)"
+        elif c["inside_count"] == 0 and (row.occupancy_verification_status or "") in ("", "Verifying..."):
+            row.occupancy_verification_status = "Verified (0 Inside)"
+        if note:
+            row.notes = f"{row.notes} | {note}".strip(" |")
 
     def stop_monitoring_run(
         self,
@@ -1229,20 +1488,65 @@ class DatabaseManager:
             row = db.get(MonitoringRunModel, run_id)
             if not row:
                 return None
-            if row.status == "RUNNING":
-                self._finalize_run_row(db, row, stopped_at=stopped_at or datetime.utcnow(), note=note)
+            if row.status in ("RUNNING", "INITIALIZING", "STOPPING"):
+                self._finalize_run_row(
+                    db,
+                    row,
+                    stopped_at=stopped_at or datetime.utcnow(),
+                    note=note,
+                    target_status="STOPPED",
+                )
                 db.commit()
                 db.refresh(row)
             return self._run_to_out(db, row)
 
-    def close_stale_running_runs(self, note: str = "Auto-stopped on startup") -> int:
+    def recover_interrupted_runs(self, note: str = "Interrupted by unexpected shutdown/restart") -> list[MonitoringRunOut]:
+        """Detect previously active sessions on startup, mark Interrupted cleanly without duplicating."""
         with self._lock, self._session() as db:
-            running = db.query(MonitoringRunModel).filter(MonitoringRunModel.status == "RUNNING").all()
+            running = (
+                db.query(MonitoringRunModel)
+                .filter(MonitoringRunModel.status.in_(["RUNNING", "INITIALIZING", "STOPPING"]))
+                .order_by(MonitoringRunModel.id)
+                .all()
+            )
+            if not running:
+                return []
             now = datetime.utcnow()
+            out: list[MonitoringRunOut] = []
             for row in running:
-                self._finalize_run_row(db, row, stopped_at=now, note=note)
+                # Prefer last recorded event timestamp if available, else startup detection time
+                last_ev = (
+                    db.query(PersonEventModel.timestamp)
+                    .filter(PersonEventModel.run_id == row.id)
+                    .order_by(desc(PersonEventModel.timestamp))
+                    .first()
+                )
+                eff_stop = max(row.started_at, last_ev[0]) if last_ev and last_ev[0] else now
+                row.recovery_status = "RECOVERED_ON_STARTUP"
+                self._finalize_run_row(db, row, stopped_at=eff_stop, note=note, target_status="INTERRUPTED")
             db.commit()
-            return len(running)
+            for row in running:
+                db.refresh(row)
+                out.append(self._run_to_out(db, row))
+            return out
+
+    def resolve_interrupted_run(self, run_id: int, close_as_completed: bool = False, note: str = "") -> MonitoringRunOut | None:
+        """Allow authorized operator review/closure of an interrupted session."""
+        with self._lock, self._session() as db:
+            row = db.get(MonitoringRunModel, run_id)
+            if not row:
+                return None
+            if close_as_completed and row.status == "INTERRUPTED":
+                row.status = "STOPPED"
+            row.recovery_status = "OPERATOR_REVIEWED"
+            if note:
+                row.notes = f"{row.notes} | {note}".strip(" |")
+            db.commit()
+            db.refresh(row)
+            return self._run_to_out(db, row)
+
+    def close_stale_running_runs(self, note: str = "Interrupted session recovered on startup") -> int:
+        return len(self.recover_interrupted_runs(note=note))
 
     def get_active_monitoring_run(self) -> MonitoringRunOut | None:
         with self._lock, self._session() as db:
@@ -1263,18 +1567,517 @@ class DatabaseManager:
         self,
         date_from: str | None = None,
         date_to: str | None = None,
+        status: str | None = None,
+        session_id: int | None = None,
         limit: int = 200,
     ) -> list[MonitoringRunOut]:
         with self._lock, self._session() as db:
             q = db.query(MonitoringRunModel)
+            if session_id is not None:
+                q = q.filter(MonitoringRunModel.id == session_id)
             if date_from:
                 start_dt = datetime.strptime(date_from, "%Y-%m-%d")
                 q = q.filter(MonitoringRunModel.started_at >= start_dt)
             if date_to:
                 end_dt = datetime.strptime(date_to, "%Y-%m-%d") + timedelta(days=1)
                 q = q.filter(MonitoringRunModel.started_at < end_dt)
+            if status:
+                st_norm = status.strip().lower()
+                status_map = {
+                    "active": "RUNNING",
+                    "running": "RUNNING",
+                    "completed": "STOPPED",
+                    "stopped": "STOPPED",
+                    "interrupted": "INTERRUPTED",
+                    "initializing": "INITIALIZING",
+                    "initialization failed": "FAILED",
+                    "failed": "FAILED",
+                }
+                db_st = status_map.get(st_norm, status.strip())
+                q = q.filter(MonitoringRunModel.status == db_st)
             rows = q.order_by(desc(MonitoringRunModel.id)).limit(limit).all()
             return [self._run_to_out(db, r) for r in rows]
+
+    # ---------- Unfinished Visits & Carry-Forward Verification ----------
+
+    def list_unfinished_prior_visits(self, exclude_run_id: int | None = None) -> list[SessionOut]:
+        """List prior INSIDE/INCOMPLETE visits with no exit that have not yet been carried forward or closed."""
+        with self._lock, self._session() as db:
+            carried_ids = {
+                int(r[0])
+                for r in db.query(MonitoringSessionModel.carried_over_from_visit_id)
+                .filter(MonitoringSessionModel.carried_over_from_visit_id.isnot(None))
+                .all()
+            }
+            q = db.query(MonitoringSessionModel).filter(
+                MonitoringSessionModel.exit_time.is_(None),
+                MonitoringSessionModel.status.in_(
+                    [SessionStatus.INSIDE.value, SessionStatus.INCOMPLETE.value, SessionStatus.FLAGGED.value]
+                ),
+            )
+            if exclude_run_id is not None:
+                q = q.filter(
+                    (MonitoringSessionModel.run_id != exclude_run_id) | (MonitoringSessionModel.run_id.is_(None))
+                )
+            rows = q.order_by(MonitoringSessionModel.entry_time).all()
+            return [self._session_to_out(r) for r in rows if r.id not in carried_ids]
+
+    def carry_forward_visit(
+        self,
+        prior_visit_id: int,
+        target_run_id: int,
+        track_id: int = 0,
+        permanent_person_id: int | None = None,
+        person_label: str | None = None,
+    ) -> SessionOut | None:
+        """Carry an existing occupant's visit into the new session WITHOUT fabricating a new entry event or mutating the prior session."""
+        with self._lock, self._session() as db:
+            prior = db.get(MonitoringSessionModel, prior_visit_id)
+            if not prior:
+                return None
+            existing = (
+                db.query(MonitoringSessionModel)
+                .filter(
+                    MonitoringSessionModel.run_id == target_run_id,
+                    MonitoringSessionModel.carried_over_from_visit_id == prior_visit_id,
+                )
+                .first()
+            )
+            if existing:
+                return self._session_to_out(existing)
+            orig_ts = getattr(prior, "original_entry_time", None) or prior.entry_time
+            pid = permanent_person_id or prior.permanent_person_id
+            lbl = person_label or (f"Person {pid}" if pid else "")
+            note = f"{lbl} | Verified occupant carried forward from Session #{prior.run_id}".strip(" |")
+            row = MonitoringSessionModel(
+                camera_id=prior.camera_id,
+                track_id=track_id if track_id > 0 else prior.track_id,
+                run_id=target_run_id,
+                permanent_person_id=pid,
+                entry_osnet=prior.entry_osnet,
+                outside_arrival_time=prior.outside_arrival_time,
+                outside_snapshot_path=prior.outside_snapshot_path,
+                entry_time=orig_ts,
+                original_entry_time=orig_ts,
+                carried_over_from_visit_id=prior_visit_id,
+                entry_snapshot_path=prior.entry_snapshot_path,
+                status=SessionStatus.INSIDE.value,
+                notes=note,
+                rfid_tag_id=prior.rfid_tag_id,
+                employee_name=prior.employee_name,
+                rfid_verification_status=prior.rfid_verification_status,
+            )
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            return self._session_to_out(row)
+
+    # ---------- Camera Connection Logs (Camera Health Report) ----------
+
+    def log_camera_connection(
+        self,
+        camera_id: int,
+        camera_name: str,
+        event_type: str,
+        new_status: str,
+        *,
+        previous_status: str = "",
+        run_id: int | None = None,
+        timestamp: datetime | None = None,
+        duration_seconds: float | None = None,
+        detail: str = "",
+    ) -> CameraConnectionLogOut:
+        with self._lock, self._session() as db:
+            ts = timestamp or datetime.utcnow()
+            calc_dur = float(duration_seconds) if duration_seconds is not None else 0.0
+            if duration_seconds is None and event_type == "CONNECTED":
+                last_disc = (
+                    db.query(CameraConnectionLogModel)
+                    .filter(
+                        CameraConnectionLogModel.camera_id == camera_id,
+                        CameraConnectionLogModel.event_type.in_(["DISCONNECTED", "RECONNECTING", "ERROR"]),
+                    )
+                    .order_by(desc(CameraConnectionLogModel.timestamp), desc(CameraConnectionLogModel.id))
+                    .first()
+                )
+                if last_disc and ts >= last_disc.timestamp:
+                    calc_dur = max(0.0, (ts - last_disc.timestamp).total_seconds())
+            row = CameraConnectionLogModel(
+                camera_id=camera_id,
+                camera_name=camera_name,
+                run_id=run_id,
+                event_type=event_type,
+                previous_status=previous_status,
+                new_status=new_status,
+                timestamp=ts,
+                duration_seconds=calc_dur,
+                detail=detail,
+            )
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            return CameraConnectionLogOut(
+                id=row.id,
+                camera_id=row.camera_id,
+                camera_name=row.camera_name,
+                run_id=row.run_id,
+                event_type=row.event_type,
+                previous_status=row.previous_status,
+                new_status=row.new_status,
+                timestamp=row.timestamp,
+                duration_seconds=row.duration_seconds,
+                detail=row.detail,
+            )
+
+    def list_camera_connection_logs(
+        self,
+        camera_id: int | None = None,
+        run_id: int | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        limit: int = 1000,
+    ) -> list[CameraConnectionLogOut]:
+        with self._lock, self._session() as db:
+            q = db.query(CameraConnectionLogModel)
+            if camera_id is not None:
+                q = q.filter(CameraConnectionLogModel.camera_id == camera_id)
+            if run_id is not None:
+                q = q.filter(CameraConnectionLogModel.run_id == run_id)
+            if date_from:
+                q = q.filter(CameraConnectionLogModel.timestamp >= datetime.strptime(date_from, "%Y-%m-%d"))
+            if date_to:
+                q = q.filter(CameraConnectionLogModel.timestamp < datetime.strptime(date_to, "%Y-%m-%d") + timedelta(days=1))
+            rows = q.order_by(CameraConnectionLogModel.timestamp, CameraConnectionLogModel.id).limit(limit).all()
+            return [
+                CameraConnectionLogOut(
+                    id=r.id,
+                    camera_id=r.camera_id,
+                    camera_name=r.camera_name,
+                    run_id=r.run_id,
+                    event_type=r.event_type,
+                    previous_status=r.previous_status,
+                    new_status=r.new_status,
+                    timestamp=r.timestamp,
+                    duration_seconds=r.duration_seconds,
+                    detail=r.detail,
+                )
+                for r in rows
+            ]
+
+    # ---------- Camera Tampering Events ----------
+
+    def record_tampering_event(
+        self,
+        camera_id: int,
+        camera_name: str,
+        tampering_type: str,
+        *,
+        run_id: int | None = None,
+        detection_time: datetime | None = None,
+        confirmation_time: datetime | None = None,
+        severity: str = "WARNING",
+        event_status: str = "Suspected",
+        evidence_snapshot_path: str | None = None,
+        detail: str = "",
+    ) -> CameraTamperingEventOut:
+        with self._lock, self._session() as db:
+            ts = detection_time or datetime.utcnow()
+            # Update open (unrecovered) event for this camera & run instead of flooding per frame
+            open_ev = (
+                db.query(CameraTamperingEventModel)
+                .filter(
+                    CameraTamperingEventModel.camera_id == camera_id,
+                    CameraTamperingEventModel.run_id == run_id,
+                    CameraTamperingEventModel.event_status.in_(["Suspected", "Confirmed", "Recovering"]),
+                )
+                .order_by(desc(CameraTamperingEventModel.id))
+                .first()
+            )
+            if open_ev is not None:
+                open_ev.tampering_type = tampering_type or open_ev.tampering_type
+                open_ev.severity = severity
+                open_ev.event_status = event_status
+                if confirmation_time and open_ev.confirmation_time is None:
+                    open_ev.confirmation_time = confirmation_time
+                if evidence_snapshot_path and not open_ev.evidence_snapshot_path:
+                    open_ev.evidence_snapshot_path = evidence_snapshot_path
+                if detail:
+                    open_ev.detail = detail
+                if run_id is not None and open_ev.run_id is None:
+                    open_ev.run_id = run_id
+                db.commit()
+                db.refresh(open_ev)
+                row = open_ev
+            else:
+                row = CameraTamperingEventModel(
+                    run_id=run_id,
+                    camera_id=camera_id,
+                    camera_name=camera_name,
+                    tampering_type=tampering_type,
+                    detection_time=ts,
+                    confirmation_time=confirmation_time,
+                    severity=severity,
+                    event_status=event_status,
+                    evidence_snapshot_path=evidence_snapshot_path,
+                    detail=detail,
+                )
+                db.add(row)
+                db.commit()
+                db.refresh(row)
+            return CameraTamperingEventOut(
+                id=row.id,
+                run_id=row.run_id,
+                session_code=f"SESS-{row.run_id:04d}" if row.run_id else "",
+                camera_id=row.camera_id,
+                camera_name=row.camera_name,
+                tampering_type=row.tampering_type,
+                detection_time=row.detection_time,
+                confirmation_time=row.confirmation_time,
+                recovery_time=row.recovery_time,
+                duration_seconds=row.duration_seconds,
+                severity=row.severity,
+                event_status=row.event_status,
+                evidence_snapshot_path=row.evidence_snapshot_path,
+                detail=row.detail,
+            )
+
+    def resolve_tampering_event(
+        self,
+        camera_id: int,
+        recovery_time: datetime | None = None,
+        status: str = "Recovered",
+        run_id: int | None = None,
+    ) -> CameraTamperingEventOut | None:
+        with self._lock, self._session() as db:
+            ts = recovery_time or datetime.utcnow()
+            row = (
+                db.query(CameraTamperingEventModel)
+                .filter(
+                    CameraTamperingEventModel.camera_id == camera_id,
+                    CameraTamperingEventModel.run_id == run_id,
+                    CameraTamperingEventModel.event_status.in_(["Suspected", "Confirmed", "Recovering"]),
+                )
+                .order_by(desc(CameraTamperingEventModel.id))
+                .first()
+            )
+            if not row:
+                return None
+            row.event_status = status
+            if status == "Recovered":
+                row.recovery_time = ts
+                row.duration_seconds = max(0.0, (ts - row.detection_time).total_seconds())
+            db.commit()
+            db.refresh(row)
+            return CameraTamperingEventOut(
+                id=row.id,
+                run_id=row.run_id,
+                session_code=f"SESS-{row.run_id:04d}" if row.run_id else "",
+                camera_id=row.camera_id,
+                camera_name=row.camera_name,
+                tampering_type=row.tampering_type,
+                detection_time=row.detection_time,
+                confirmation_time=row.confirmation_time,
+                recovery_time=row.recovery_time,
+                duration_seconds=row.duration_seconds,
+                severity=row.severity,
+                event_status=row.event_status,
+                evidence_snapshot_path=row.evidence_snapshot_path,
+                detail=row.detail,
+            )
+
+    def list_tampering_events(
+        self,
+        run_id: int | None = None,
+        camera_id: int | None = None,
+        tampering_type: str | None = None,
+        severity: str | None = None,
+        event_status: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        limit: int = 500,
+    ) -> list[CameraTamperingEventOut]:
+        with self._lock, self._session() as db:
+            q = db.query(CameraTamperingEventModel)
+            if run_id is not None:
+                q = q.filter(CameraTamperingEventModel.run_id == run_id)
+            if camera_id is not None:
+                q = q.filter(CameraTamperingEventModel.camera_id == camera_id)
+            if tampering_type:
+                q = q.filter(CameraTamperingEventModel.tampering_type == tampering_type)
+            if severity:
+                q = q.filter(CameraTamperingEventModel.severity == severity)
+            if event_status:
+                q = q.filter(CameraTamperingEventModel.event_status == event_status)
+            if date_from:
+                q = q.filter(CameraTamperingEventModel.detection_time >= datetime.strptime(date_from, "%Y-%m-%d"))
+            if date_to:
+                q = q.filter(CameraTamperingEventModel.detection_time < datetime.strptime(date_to, "%Y-%m-%d") + timedelta(days=1))
+            rows = q.order_by(desc(CameraTamperingEventModel.detection_time), desc(CameraTamperingEventModel.id)).limit(limit).all()
+            return [
+                CameraTamperingEventOut(
+                    id=r.id,
+                    run_id=r.run_id,
+                    session_code=f"SESS-{r.run_id:04d}" if r.run_id else "",
+                    camera_id=r.camera_id,
+                    camera_name=r.camera_name,
+                    tampering_type=r.tampering_type,
+                    detection_time=r.detection_time,
+                    confirmation_time=r.confirmation_time,
+                    recovery_time=r.recovery_time,
+                    duration_seconds=r.duration_seconds,
+                    severity=r.severity,
+                    event_status=r.event_status,
+                    evidence_snapshot_path=r.evidence_snapshot_path,
+                    detail=r.detail,
+                )
+                for r in rows
+            ]
+
+    # ---------- Rule Engine Suspicious Activity Events ----------
+
+    def create_security_event(
+        self,
+        *,
+        rule_id: str,
+        rule_name: str,
+        activity_type: str,
+        description: str,
+        severity: str = "WARNING",
+        run_id: int | None = None,
+        person_id: int | None = None,
+        person_label: str = "Unknown",
+        camera_id: int | None = None,
+        camera_name: str = "",
+        track_id: int | None = None,
+        detection_time: datetime | None = None,
+        evidence_path: str | None = None,
+        event_status: str = "Open",
+        camera_role: str | None = None,
+        alert_category: AlertCategory | None = None,
+        alerts_enabled: bool = True,
+        on_alert=None,
+    ) -> SuspiciousActivityEventOut:
+        with self._lock, self._session() as db:
+            ts = detection_time or datetime.utcnow()
+            row = SecurityEventModel(
+                camera_role=camera_role,
+                run_id=run_id,
+                rule_id=rule_id,
+                rule_name=rule_name,
+                activity_type=activity_type,
+                person_id=person_id,
+                person_label=person_label or "Unknown",
+                camera_id=camera_id,
+                camera_name=camera_name,
+                track_id=track_id,
+                detection_time=ts,
+                severity=severity,
+                description=description,
+                evidence_path=evidence_path,
+                event_status=event_status,
+            )
+            db.add(row)
+            alert = None
+            if alert_category and alerts_enabled:
+                db.flush()
+                alert = AlertModel(timestamp=ts, camera_id=camera_id, run_id=run_id,
+                                   category=alert_category.value, severity=severity,
+                                   title=rule_name, message=description, security_event_id=row.id)
+                db.add(alert)
+            if alert_category == AlertCategory.CAMERA_TAMPERING:
+                db.add(CameraTamperingEventModel(
+                    camera_id=camera_id, camera_name=camera_name, run_id=run_id,
+                    detection_time=ts, confirmation_time=ts, tampering_type=activity_type,
+                    event_status="New", severity=severity, detail=f"{rule_id} | {description}",
+                    evidence_snapshot_path=evidence_path))
+            db.commit()
+            db.refresh(row)
+            if alert and on_alert:
+                on_alert(self._alert_to_out(alert))
+            return SuspiciousActivityEventOut(
+                camera_role=row.camera_role,
+                id=row.id,
+                run_id=row.run_id,
+                session_code=f"SESS-{row.run_id:04d}" if row.run_id else "",
+                rule_id=row.rule_id,
+                rule_name=row.rule_name,
+                activity_type=row.activity_type,
+                person_id=row.person_id,
+                person_label=row.person_label,
+                camera_id=row.camera_id,
+                camera_name=row.camera_name,
+                track_id=row.track_id,
+                detection_time=row.detection_time,
+                severity=row.severity,
+                description=row.description,
+                evidence_path=row.evidence_path,
+                event_status=row.event_status,
+            )
+
+    def update_security_event_status(self, event_id: int, event_status: str) -> bool:
+        with self._lock, self._session() as db:
+            row = db.get(SecurityEventModel, event_id)
+            if not row:
+                return False
+            row.event_status = event_status
+            for alert in db.query(AlertModel).filter_by(security_event_id=row.id):
+                alert.acknowledged = event_status not in ("New", "Open")
+            db.commit()
+            return True
+
+    def list_security_events(
+        self,
+        run_id: int | None = None,
+        camera_id: int | None = None,
+        person_id: int | None = None,
+        activity_type: str | None = None,
+        severity: str | None = None,
+        event_status: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        limit: int = 500,
+    ) -> list[SuspiciousActivityEventOut]:
+        with self._lock, self._session() as db:
+            q = db.query(SecurityEventModel)
+            if run_id is not None:
+                q = q.filter(SecurityEventModel.run_id == run_id)
+            if camera_id is not None:
+                q = q.filter(SecurityEventModel.camera_id == camera_id)
+            if person_id is not None:
+                q = q.filter(SecurityEventModel.person_id == person_id)
+            if activity_type:
+                q = q.filter(SecurityEventModel.activity_type == activity_type)
+            if severity:
+                q = q.filter(SecurityEventModel.severity == severity)
+            if event_status:
+                q = q.filter(SecurityEventModel.event_status == event_status)
+            if date_from:
+                q = q.filter(SecurityEventModel.detection_time >= datetime.strptime(date_from, "%Y-%m-%d"))
+            if date_to:
+                q = q.filter(SecurityEventModel.detection_time < datetime.strptime(date_to, "%Y-%m-%d") + timedelta(days=1))
+            rows = q.order_by(desc(SecurityEventModel.detection_time), desc(SecurityEventModel.id)).limit(limit).all()
+            return [
+                SuspiciousActivityEventOut(
+                    camera_role=r.camera_role,
+                    id=r.id,
+                    run_id=r.run_id,
+                    session_code=f"SESS-{r.run_id:04d}" if r.run_id else "",
+                    rule_id=r.rule_id,
+                    rule_name=r.rule_name,
+                    activity_type=r.activity_type,
+                    person_id=r.person_id,
+                    person_label=r.person_label,
+                    camera_id=r.camera_id,
+                    camera_name=r.camera_name,
+                    track_id=r.track_id,
+                    detection_time=r.detection_time,
+                    severity=r.severity,
+                    description=r.description,
+                    evidence_path=r.evidence_path,
+                    event_status=r.event_status,
+                )
+                for r in rows
+            ]
 
     # ---------- Application Settings & DB Info ----------
 

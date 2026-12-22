@@ -13,6 +13,18 @@ from pydantic import BaseModel, Field
 class CameraRole(str, Enum):
     OUTSIDE_ROOM = "OUTSIDE_ROOM"
     VAULT_ROOM = "VAULT_ROOM"
+    ENTRANCE = "ENTRANCE"
+    CORRIDOR = "CORRIDOR"
+    RESTRICTED_AREA = "RESTRICTED_AREA"
+    GENERAL_MONITORING = "GENERAL_MONITORING"
+
+
+class TamperingStatus(str, Enum):
+    NORMAL = "Normal"
+    SUSPECTED = "Suspected Tampering"
+    CONFIRMED = "Tampering Confirmed"
+    RECOVERING = "Recovering"
+    DISCONNECTED = "Camera Disconnected"
 
 
 class ConnectionStatus(str, Enum):
@@ -57,6 +69,7 @@ class CrossingDirection(str, Enum):
 
 
 class EventType(str, Enum):
+    GENERAL_DETECTION = "GENERAL DETECTION"
     OUTSIDE_ARRIVAL = "OUTSIDE ARRIVAL"
     OUTSIDE_ENTRY = "OUTSIDE ENTRY"
     VAULT_ENTRY = "VAULT ENTRY"
@@ -72,6 +85,34 @@ class EventStatus(str, Enum):
     UNCERTAIN = "UNCERTAIN"
     WARNING = "WARNING"
     NEEDS_RECONCILIATION = "NEEDS_RECONCILIATION"
+
+
+class RunLifecycleStatus(str, Enum):
+    NOT_STARTED = "Not Started"
+    INITIALIZING = "Initializing"
+    ACTIVE = "Active"
+    STOPPING = "Stopping"
+    COMPLETED = "Completed"
+    INTERRUPTED = "Interrupted"
+    FAILED = "Initialization Failed"
+
+
+def map_run_display_status(raw_status: str | None) -> str:
+    raw = (raw_status or "").strip().upper()
+    mapping = {
+        "NOT_STARTED": RunLifecycleStatus.NOT_STARTED.value,
+        "INITIALIZING": RunLifecycleStatus.INITIALIZING.value,
+        "RUNNING": RunLifecycleStatus.ACTIVE.value,
+        "ACTIVE": RunLifecycleStatus.ACTIVE.value,
+        "STOPPING": RunLifecycleStatus.STOPPING.value,
+        "STOPPED": RunLifecycleStatus.COMPLETED.value,
+        "COMPLETED": RunLifecycleStatus.COMPLETED.value,
+        "INTERRUPTED": RunLifecycleStatus.INTERRUPTED.value,
+        "FAILED": RunLifecycleStatus.FAILED.value,
+        "INITIALIZATION FAILED": RunLifecycleStatus.FAILED.value,
+        "INITIALIZATION_FAILED": RunLifecycleStatus.FAILED.value,
+    }
+    return mapping.get(raw, raw_status or RunLifecycleStatus.NOT_STARTED.value)
 
 
 class SessionStatus(str, Enum):
@@ -122,6 +163,7 @@ class AlertSeverity(str, Enum):
 class AlertCategory(str, Enum):
     CAMERA_DISCONNECTED = "CAMERA_DISCONNECTED"
     CAMERA_RECONNECTED = "CAMERA_RECONNECTED"
+    CAMERA_TAMPERING = "CAMERA_TAMPERING"
     OUTSIDE_ARRIVAL = "OUTSIDE_ARRIVAL"
     OUTSIDE_ENTRY = "OUTSIDE_ENTRY"
     OUTSIDE_EXIT = "OUTSIDE_EXIT"
@@ -132,6 +174,13 @@ class AlertCategory(str, Enum):
     PROCESSING_FAILURE = "PROCESSING_FAILURE"
     EXTENDED_STAY = "EXTENDED_STAY"
     MULTIPLE_ENTRY = "MULTIPLE_ENTRY"
+    UNKNOWN_PERSON = "UNKNOWN_PERSON"
+    LOW_REID_CONFIDENCE = "LOW_REID_CONFIDENCE"
+    IDENTITY_MISMATCH = "IDENTITY_MISMATCH"
+    TAILGATING = "TAILGATING"
+    EXCESSIVE_WAITING = "EXCESSIVE_WAITING"
+    CROWD_DETECTED = "CROWD_DETECTED"
+    UNUSUAL_MOVEMENT = "UNUSUAL_MOVEMENT"
     # Legacy RFID / full-body alert categories kept for compatibility
     MISSING_RFID = "MISSING_RFID"
     RFID_MISMATCH = "RFID_MISMATCH"
@@ -212,9 +261,11 @@ class CrossingResult:
 
 
 class CameraConfigIn(BaseModel):
-    id: int = Field(..., ge=1, le=2)
+    id: int = Field(..., ge=1, le=64)
     name: str = Field(..., min_length=1, max_length=100)
-    role: CameraRole
+    role: CameraRole = CameraRole.GENERAL_MONITORING
+    location: str = ""
+    camera_type: str = "RTSP IP Camera"
     ip_address: str = ""
     rtsp_url: str = ""
     username: str = ""
@@ -224,6 +275,7 @@ class CameraConfigIn(BaseModel):
     resolution_height: int = Field(720, ge=120, le=4320)
     fps: int = Field(15, ge=1, le=120)
     connection_timeout_sec: float = Field(5.0, ge=1.0, le=60.0)
+    reconnect_interval_sec: float = Field(3.0, ge=0.5, le=120.0)
     enabled: bool = True
 
 
@@ -231,6 +283,8 @@ class CameraConfigOut(BaseModel):
     id: int
     name: str
     role: CameraRole
+    location: str = ""
+    camera_type: str = "RTSP IP Camera"
     ip_address: str
     rtsp_url_masked: str
     username: str
@@ -239,6 +293,7 @@ class CameraConfigOut(BaseModel):
     resolution_height: int
     fps: int
     connection_timeout_sec: float
+    reconnect_interval_sec: float = 3.0
     enabled: bool
     connection_status: ConnectionStatus = ConnectionStatus.UNCONFIGURED
     actual_fps: float = 0.0
@@ -282,7 +337,7 @@ class VirtualLineSchema(BaseModel):
 
 
 class PolygonROISchema(BaseModel):
-    camera_id: int = Field(..., ge=1, le=2)
+    camera_id: int = Field(..., ge=1, le=64)
     points: list[PolygonPoint] = Field(default_factory=list)
     entry_direction_dx: float = 0.0
     entry_direction_dy: float = 1.0
@@ -290,6 +345,18 @@ class PolygonROISchema(BaseModel):
     reference_width: int = 1280
     reference_height: int = 720
     updated_at: datetime | None = None
+
+
+class ROIZoneItem(BaseModel):
+    id: str = "roi_1"
+    name: str = "ROI 1"
+    category: str = "Monitoring Zone"  # Entrance | Exit | Doorway / Crossing | Monitoring Zone | Restricted Zone
+    shape: str = "POLYGON"  # POLYGON | RECTANGLE
+    points: list[PolygonPoint] = Field(default_factory=list)
+    enabled: bool = True
+    direction_dx: float = 0.0
+    direction_dy: float = 1.0
+    full_body_required: bool = True
 
 
 class Camera2LinesSchema(BaseModel):
@@ -305,11 +372,12 @@ class Camera2LinesSchema(BaseModel):
 
 
 class ROIConfigSchema(BaseModel):
-    camera_id: int = Field(..., ge=1, le=2)
+    camera_id: int = Field(..., ge=1, le=64)
     roi_type: str = "COMBINED"
     polygon_points: list[PolygonPoint] = Field(default_factory=list)  # Doorway polygon
     inside_region: list[PolygonPoint] = Field(default_factory=list)
     outside_region: list[PolygonPoint] = Field(default_factory=list)
+    zones: list[ROIZoneItem] = Field(default_factory=list)
     entry_line: VirtualLineSchema | None = None
     exit_line: VirtualLineSchema | None = None
     outer_line: VirtualLineSchema | None = None
@@ -339,6 +407,7 @@ class RFIDCardIn(BaseModel):
 
 
 class AlertOut(BaseModel):
+    security_event_id: int | None = None
     id: int
     timestamp: datetime
     camera_id: int | None
@@ -410,22 +479,85 @@ class SessionOut(BaseModel):
     employee_name: str | None = None
     rfid_verification_status: RFIDVerificationStatus = RFIDVerificationStatus.NOT_APPLICABLE
     run_id: int | None = None
+    original_entry_time: datetime | None = None
+    carried_over_from_visit_id: int | None = None
 
 
 class MonitoringRunOut(BaseModel):
     id: int
+    session_code: str = ""
     name: str
     started_at: datetime
     stopped_at: datetime | None = None
     duration_seconds: float = 0.0
-    status: str = "RUNNING"  # RUNNING | STOPPED
+    status: str = "RUNNING"  # RUNNING | STOPPED | INTERRUPTED | INITIALIZING | STOPPING | FAILED
+    display_status: str = "Active"
     outside_arrivals_count: int = 0
     outside_entries_count: int = 0
     outside_exits_count: int = 0
     vault_entries_count: int = 0
     vault_exits_count: int = 0
     inside_count: int = 0
+    occupancy_verification_status: str = "Verified"
+    initial_occupancy_count: int = 0
+    final_occupancy_count: int = 0
+    total_people_observed: int = 0
+    tampering_events_count: int = 0
+    suspicious_events_count: int = 0
+    camera_init_summary: list[dict[str, Any]] = Field(default_factory=list)
+    pipeline_init_summary: dict[str, Any] = Field(default_factory=dict)
+    recovery_status: str = ""
     notes: str = ""
+
+
+class CameraConnectionLogOut(BaseModel):
+    id: int
+    camera_id: int
+    camera_name: str
+    run_id: int | None = None
+    event_type: str
+    previous_status: str = ""
+    new_status: str
+    timestamp: datetime
+    duration_seconds: float = 0.0
+    detail: str = ""
+
+
+class CameraTamperingEventOut(BaseModel):
+    id: int
+    run_id: int | None = None
+    session_code: str = ""
+    camera_id: int
+    camera_name: str
+    tampering_type: str
+    detection_time: datetime
+    confirmation_time: datetime | None = None
+    recovery_time: datetime | None = None
+    duration_seconds: float = 0.0
+    severity: str = "WARNING"
+    event_status: str = "Suspected"
+    evidence_snapshot_path: str | None = None
+    detail: str = ""
+
+
+class SuspiciousActivityEventOut(BaseModel):
+    camera_role: str | None = None
+    id: int
+    run_id: int | None = None
+    session_code: str = ""
+    rule_id: str
+    rule_name: str
+    activity_type: str
+    person_id: int | None = None
+    person_label: str = "Unknown"
+    camera_id: int | None = None
+    camera_name: str = ""
+    track_id: int | None = None
+    detection_time: datetime
+    severity: str = "WARNING"
+    description: str
+    evidence_path: str | None = None
+    event_status: str = "Open"
 
 
 class SettingsUpdate(BaseModel):

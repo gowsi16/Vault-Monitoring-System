@@ -18,6 +18,10 @@ from vault_monitor.events.event_manager import EntryExitEventManager
 from vault_monitor.events.occupancy_engine import OccupancyMonitoringEngine
 from vault_monitor.events.rfid_manager import FileDropRFIDAdapter, RFIDIntegrationManager
 from vault_monitor.events.snapshot_manager import SnapshotCaptureManager
+from vault_monitor.events.camera_rules import CameraPolicies
+from vault_monitor.events.session_labels import SessionLabels
+from vault_monitor.events.tamper_detector import CameraTamperDetector
+from vault_monitor.model_manager.pipeline_controller import PipelineStageController
 from vault_monitor.models.schemas import (
     AlertCategory,
     AlertSeverity,
@@ -68,6 +72,7 @@ class VaultSystemCoordinator:
             thresholds=self.config.alerts,
             require_manual_session=self.config.require_manual_session,
         )
+        self.occupancy_engine.rule_engine = self.rule_engine
         from vault_monitor.ai.segmentation import PersonSegmentationEngine
         from vault_monitor.database.person_db import PersonIdentityDB
         from vault_monitor.events.person_reid import PermanentPersonReIDService
@@ -96,11 +101,16 @@ class VaultSystemCoordinator:
             multi_person_window_seconds=self.config.alerts.multi_person_window_seconds,
             rfid_enabled=(self.config.rfid_mode != "disabled"),
         )
+        self.event_manager.rule_engine = self.rule_engine
 
+        self._last_cam_statuses: dict[int, ConnectionStatus] = {}
         self.camera_manager = CameraManager(
             db=self.db,
             on_status_change=self._on_camera_status_change,
         )
+        self.tamper_detector = CameraTamperDetector()
+        self.policies = CameraPolicies(self.db)
+        self.assignments = self.db.get_setting("camera_models", {})
 
         self.detector: DetectorProtocol = detector_override or HumanDetectionEngine(
             ai_config=self.config.ai,
@@ -133,52 +143,184 @@ class VaultSystemCoordinator:
             segmentation_engine=self.segmentation_engine,
         )
 
-        init_recording = not self.config.require_manual_session
-        self.workers: dict[int, CameraProcessingWorker] = {
-            1: CameraProcessingWorker(
-                camera_id=1,
-                camera_role=CameraRole.OUTSIDE_ROOM,
-                camera_manager=self.camera_manager,
-                detector=self.detector,
-                tracker_engine=self.tracker_engine,
-                polygon_manager=self.polygon_manager,
-                outside_validator=self.outside_validator,
-                outside_line_engine=self.outside_line_engine,
-                event_manager=self.event_manager,
-                occupancy_engine=self.occupancy_engine,
-                alert_manager=self.alert_manager,
-                person_reid=self.person_reid,
-                inference_fps=self.config.ai.inference_fps,
-                recording_enabled=init_recording,
-            ),
-            2: CameraProcessingWorker(
-                camera_id=2,
-                camera_role=CameraRole.VAULT_ROOM,
-                camera_manager=self.camera_manager,
-                detector=self.detector,
-                tracker_engine=self.tracker_engine,
-                polygon_manager=self.polygon_manager,
-                inside_line_engine=self.inside_line_engine,
-                event_manager=self.event_manager,
-                occupancy_engine=self.occupancy_engine,
-                alert_manager=self.alert_manager,
-                person_reid=self.person_reid,
-                inference_fps=self.config.ai.inference_fps,
-                recording_enabled=init_recording,
-            ),
-        }
-
-        self._session_lock = threading.Lock()
+        self._session_lock = threading.RLock()
+        self.outside_ids = set()
+        self.vault_ids = set()
+        self.person_reid.outside_ids = self.outside_ids
+        self.rule_engine.outside_ids = self.outside_ids
+        self.event_manager.vault_ids = self.vault_ids
+        self.occupancy_engine.outside_ids = self.outside_ids
+        self.occupancy_engine.vault_ids = self.vault_ids
+        self.session_labels = SessionLabels(self.db)
         self._active_run: MonitoringRunOut | None = None
-        if self.config.require_manual_session:
-            # Close any interrupted previous run so every manual Start creates a clean separate run
-            self.db.close_stale_running_runs("Closed interrupted session on startup")
-
         self._disconnect_since: dict[int, float] = {}
         self._was_disconnected_alerted: set[int] = set()
         self._housekeeping_stop = threading.Event()
         self._housekeeping_thread: threading.Thread | None = None
         self._started = False
+        self.workers: dict[int, CameraProcessingWorker] = {}
+        self.pipeline_controller = PipelineStageController(self)
+        self.snapshot_manager.is_capture_enabled = lambda: self.pipeline_controller.is_enabled("snapshot_capture")
+        self.occupancy_engine.is_enabled_fn = lambda: self.pipeline_controller.is_enabled("occupancy_management")
+        self.sync_camera_workers(self.camera_manager.configured_camera_count)
+
+        self.interrupted_sessions_on_startup: list[MonitoringRunOut] = []
+        if self.config.require_manual_session:
+            # Recover interrupted sessions cleanly without fabricating exits or duplicating runs
+            self.interrupted_sessions_on_startup = self.db.recover_interrupted_runs(
+                "Interrupted session recovered safely on startup"
+            )
+            if self.interrupted_sessions_on_startup:
+                self.alert_manager.emit_alert(
+                    category=AlertCategory.INCOMPLETE_SESSION,
+                    severity=AlertSeverity.WARNING,
+                    title="Interrupted Monitoring Session Recovered",
+                    message=(
+                        f"Recovered {len(self.interrupted_sessions_on_startup)} interrupted monitoring "
+                        "session(s) on startup. Review in Session History or verify initial occupancy."
+                    ),
+                )
+
+    def _make_worker(self, cam_id: int, role: CameraRole, recording_enabled: bool, run_id: int | None) -> CameraProcessingWorker:
+        bundle = getattr(getattr(self, "model_manager", None), "active", None)
+        eff_fps = bundle.cfg.fps if bundle else self.config.ai.inference_fps
+        outside = role == CameraRole.OUTSIDE_ROOM
+        inside = role == CameraRole.VAULT_ROOM
+        validator = line = None
+        if outside or inside:
+            line = InsideLineCrossingEngine(
+                camera_id=cam_id, thresholds=self.config.crossing,
+                entry_event_type=EventType.OUTSIDE_ENTRY if outside else EventType.VAULT_ENTRY,
+                exit_event_type=EventType.OUTSIDE_EXIT if outside else EventType.VAULT_EXIT,
+                segmentation_engine=self.segmentation_engine)
+        if outside:
+            validator = OutsidePolygonArrivalValidator(
+                camera_id=cam_id, thresholds=self.config.crossing,
+                keypoint_confidence=self.config.ai.keypoint_confidence,
+                require_pose=self.config.ai.use_pose_for_full_body)
+            if cam_id == 1:
+                self.outside_validator, self.outside_line_engine = validator, line
+        if inside and cam_id == 2:
+            self.inside_line_engine = line
+        w = CameraProcessingWorker(
+            camera_id=cam_id,
+            camera_role=role,
+            camera_manager=self.camera_manager,
+            detector=self.detector,
+            tracker_engine=self.tracker_engine,
+            polygon_manager=self.polygon_manager,
+            outside_validator=validator,
+            outside_line_engine=line if outside else None,
+            inside_line_engine=line if inside else None,
+            event_manager=self.event_manager,
+            occupancy_engine=self.occupancy_engine,
+            alert_manager=self.alert_manager,
+            person_reid=self.person_reid,
+            inference_fps=eff_fps,
+            recording_enabled=recording_enabled,
+            stage_checker=self.pipeline_controller.is_enabled,
+            tamper_detector=self.tamper_detector,
+        )
+        w.snapshot_interval = self.db.get_setting(f"snapshot_interval_{cam_id}", 0)
+        w.session_labels = self.session_labels
+        w.policies = self.policies
+        w.assignment = self.assignments.get(str(cam_id), "Managed")
+        w.set_recording_enabled(recording_enabled, run_id=run_id)
+        if bundle is not None:
+            w.bundle = bundle
+        return w
+
+    def configure_camera(self, config, *, apply=False, snapshot_interval=None):
+        """Stop the old source before activating its replacement role and stream."""
+        with self._session_lock:
+            saved = self.camera_manager.save_camera_config(config)
+            if snapshot_interval is not None:
+                self.db.set_setting(f"snapshot_interval_{config.id}", snapshot_interval)
+            self.sync_camera_workers()
+            worker = self.workers.get(config.id)
+            if worker:
+                with worker.frame_lock:
+                    worker.clear_live()
+                    if snapshot_interval is not None:
+                        worker.snapshot_interval = snapshot_interval
+                if config.enabled and (apply or (self._started and self._active_run)):
+                    self.camera_manager.restart_camera(config.id)
+            return self.camera_manager.get_camera_status(config.id) or saved
+
+    def sync_camera_workers(self, count: int | None = None) -> int:
+        with self._session_lock:
+            return self._sync_workers(count)
+
+    def _sync_workers(self, count):
+        eff_count = self.camera_manager.set_camera_count(count) if count is not None else self.camera_manager.configured_camera_count
+        cams = {c.id: c for c in self.db.get_cameras(only_configured=True)}
+        rec_enabled = (self._active_run is not None) if self.config.require_manual_session else True
+        run_id = self._active_run.id if self._active_run is not None else None
+
+        # Stop & remove workers above eff_count without touching DB history
+        for cid in list(self.workers.keys()):
+            if cid > eff_count or (cid in cams and cams[cid].role != self.workers[cid].camera_role):
+                old = self.workers[cid]
+                old.stop()
+                old.set_recording_enabled(False)
+                self.tracker_engine.reset_camera(cid)
+                if getattr(old, "bundle", None):
+                    old.bundle.tracker.reset_camera(cid)
+                self.person_reid.invalidate_camera(cid)
+                self.tamper_detector.reset_camera(cid)
+                self.occupancy_engine.update_live_tracks(cid, [])
+                with self.event_manager.event_lock:
+                    self.event_manager.registries.pop(cid, None)
+                    candidates = self.event_manager.candidates
+                    retained = [item for item in candidates if item["camera"] != cid]
+                    candidates.clear()
+                    candidates.extend(retained)
+                self.outside_ids.discard(cid)
+                self.vault_ids.discard(cid)
+                self.workers.pop(cid, None)
+
+        # Create missing workers 1..eff_count and update roles
+        for cid in range(1, eff_count + 1):
+            cam = cams.get(cid)
+            default_role = (
+                CameraRole.OUTSIDE_ROOM if cid == 1 else (CameraRole.VAULT_ROOM if cid == 2 else CameraRole.GENERAL_MONITORING)
+            )
+            role = cam.role if cam else default_role
+            if role == CameraRole.OUTSIDE_ROOM:
+                self.outside_ids.add(cid)
+            elif role == CameraRole.VAULT_ROOM:
+                self.vault_ids.add(cid)
+            w = self.workers.get(cid)
+            if w is None:
+                w = self._make_worker(cid, role, rec_enabled, run_id)
+                self.workers[cid] = w
+                if self._started:
+                    w.start()
+            else:
+                w.camera_role = role
+        return eff_count
+
+    def assign_model(self, cid, model):
+        if model not in ("Managed", "Original", "Disabled"):
+            raise ValueError(model)
+        with self._session_lock:
+            worker = self.workers[cid]
+            with worker.frame_lock:
+                assignments = {**self.assignments, str(cid): model}
+                self.db.set_setting("camera_models", assignments)
+                self.assignments = assignments
+                worker.assignment = model
+                worker.clear_live()
+                self.person_reid.invalidate_camera(cid)
+                for engine in (worker.outside_validator, worker.outside_line_engine, worker.inside_line_engine):
+                    if engine:
+                        engine.reset()
+                self.tracker_engine.reset_camera(cid)
+                if getattr(worker, "bundle", None):
+                    worker.bundle.tracker.reset_camera(cid)
+
+    def set_camera_count(self, count: int) -> int:
+        return self.sync_camera_workers(count)
 
     def _load_persisted_settings(self) -> None:
         for key, target in (
@@ -202,7 +344,7 @@ class VaultSystemCoordinator:
             self.config.rfid_mode = rfid_mode
 
     def enable_cross_camera_identity(self) -> None:
-        """Use Camera 1 enrollment for both monitoring workers and event reports."""
+        """Share verified outside observations across doorway workers."""
         from vault_monitor.ai.live_gallery import Gallery
         path = self.config.paths.resolve_person_db_path()
         self.person_reid.cross_camera = Gallery(path.with_suffix(".gallery.sqlite3"))
@@ -237,33 +379,153 @@ class VaultSystemCoordinator:
         self.camera_manager.stop_all()
         logger.info("VaultSystemCoordinator stopped")
 
+    def _collect_camera_init_summary(self, run_id: int) -> list[dict[str, Any]]:
+        summary: list[dict[str, Any]] = []
+        for cam in self.camera_manager.get_all_camera_statuses(only_configured=True):
+            if cam.enabled and self._started:
+                handler = self.camera_manager._handlers.get(cam.id)
+                if handler and handler.rtsp_url and cam.connection_status == ConnectionStatus.DISCONNECTED:
+                    self.camera_manager.connect_camera(cam.id)
+                    cam = self.camera_manager.get_camera_status(cam.id) or cam
+            summary.append(
+                {
+                    "camera_id": cam.id,
+                    "name": cam.name,
+                    "role": cam.role.value,
+                    "model": self.workers[cam.id].assignment,
+                    "rules": [r.id for r in self.policies.assigned(self.workers[cam.id])],
+                    "enabled": cam.enabled,
+                    "status": cam.connection_status.value,
+                    "last_error": cam.last_error or "",
+                }
+            )
+            self.db.log_camera_connection(
+                camera_id=cam.id,
+                camera_name=cam.name,
+                event_type="INITIALIZED",
+                new_status=cam.connection_status.value,
+                run_id=run_id,
+                detail="Enabled" if cam.enabled else "Disabled",
+            )
+        return summary
+
+    def _collect_pipeline_init_summary(self) -> tuple[dict[str, Any], list[str]]:
+        failures: list[str] = []
+        stages_list: list[dict[str, Any]] = []
+        for st in self.pipeline_controller.get_stage_snapshots():
+            stages_list.append(
+                {
+                    "step": st.step,
+                    "key": st.key,
+                    "name": st.name,
+                    "model_name": st.model_name,
+                    "enabled": st.enabled,
+                    "load_state": st.load_state,
+                    "status": st.status,
+                }
+            )
+            if st.enabled and st.load_state == "Failed":
+                failures.append(f"{st.name} model failed to load")
+        summary = {
+            "stages": stages_list,
+            "enabled_count": sum(1 for s in stages_list if s["enabled"]),
+            "total_stages": len(stages_list),
+            "tampering_enabled": self.pipeline_controller.is_enabled("camera_tampering"),
+            "rule_engine_loaded": self.rule_engine is not None,
+        }
+        return summary, failures
+
+    def _verify_initial_occupancy(self, run_id: int) -> tuple[str, int, list[Any]]:
+        """Step 5: Check unresolved prior visits & live observations without fabricating entries."""
+        unresolved = self.db.list_unfinished_prior_visits(exclude_run_id=run_id)
+        if not unresolved:
+            return "Verified (Empty)", 0, []
+        return "Verification Required", 0, unresolved
+
+    def verify_occupancy_operator(
+        self,
+        run_id: int,
+        carry_forward_visit_ids: list[int],
+        close_visit_ids: list[int],
+        operator_note: str = "Verified by operator",
+    ) -> MonitoringRunOut | None:
+        """Carry forward verified occupants (preserving original entry time & ID) and close exited ones."""
+        with self._session_lock:
+            carried = 0
+            for vid in carry_forward_visit_ids:
+                res = self.db.carry_forward_visit(prior_visit_id=vid, target_run_id=run_id)
+                if res is not None:
+                    carried += 1
+            for vid in close_visit_ids:
+                self.db.reconcile_session(vid, target_status="RECONCILED")
+            status_txt = f"Verified ({carried} Inside)" if carried > 0 else "Verified (0 Inside)"
+            return self.db.set_run_occupancy_verification(run_id, status_txt, initial_occupancy_count=carried)
+
     def start_monitoring_session(self, name: str | None = None) -> MonitoringRunOut:
-        """Start a brand-new separate monitoring session (counters start at 0, never merged)."""
+        """Create one run per start transition while preserving permanent profiles and history."""
         with self._session_lock:
             if self._active_run is not None:
-                self._stop_run_locked(note="Replaced by new session")
+                return self._active_run
+            self.sync_camera_workers()
 
-            self.outside_validator.reset()
-            self.outside_line_engine.reset()
-            self.inside_line_engine.reset()
+            # Step 1 — Generate Session (INITIALIZING)
+            run = self.db.begin_initializing_run(name=name)
+
+            # Step 2 — Initialize Cameras
+            cam_summary = self._collect_camera_init_summary(run.id)
+
+            # Step 3 — Initialize AI Pipeline & Rule Engine
+            pipe_summary, failures = self._collect_pipeline_init_summary()
+            if failures:
+                failed = self.db.fail_monitoring_run_init(
+                    run.id,
+                    "; ".join(failures),
+                    camera_init_summary=cam_summary,
+                    pipeline_init_summary=pipe_summary,
+                )
+                return failed or run
+
+            # Step 4 — Initialize Fresh Monitoring State (preserving Person Gallery & History)
+            self._was_disconnected_alerted.clear()
+            self._disconnect_since = {cid: time.monotonic() for cid in list(self._disconnect_since)}
+            self.rule_engine._crowd_since = None
+            self.rule_engine._outside_track_first_seen.clear()
+            self.session_labels.begin(run.id)
+            for worker in self.workers.values():
+                worker.set_recording_enabled(False)
+                self.tamper_detector.reset_camera(worker.camera_id)
+                for engine in (worker.outside_validator, worker.outside_line_engine, worker.inside_line_engine):
+                    if engine:
+                        engine.reset()
             self.person_reid.reset_runtime_caches()
             bundle = getattr(getattr(self, "model_manager", None), "active", None)
             if bundle:
-                for camera in (1,2):
+                for camera in list(self.workers.keys()):
                     bundle.tracker.reset_camera(camera)
                     bundle.counts[camera] = 0
-            for cam_id in (1, 2):
+            for cam_id in list(self.workers.keys()):
                 self.tracker_engine.reset_camera(cam_id)
 
-            run = self.db.start_monitoring_run(name=name)
-            self._active_run = run
             self.alert_manager.set_active_run(run.id)
             self.event_manager.set_active_run(run.id)
             self.occupancy_engine.set_active_run(run.id)
+
+            # Step 5 — Occupancy Verification (never blind-resets unexited occupants)
+            occ_ver_status, init_occ_cnt, _unresolved = self._verify_initial_occupancy(run.id)
+
+            # Step 6 — Activate Session
+            activated = self.db.activate_monitoring_run(
+                run.id,
+                camera_init_summary=cam_summary,
+                pipeline_init_summary=pipe_summary,
+                occupancy_verification_status=occ_ver_status,
+                initial_occupancy_count=init_occ_cnt,
+            ) or run
+            self._active_run = activated
             for worker in self.workers.values():
-                worker.set_recording_enabled(True, run_id=run.id)
-            logger.info("Started new isolated monitoring session #%s (%s)", run.id, run.name)
-            return run
+                worker.set_recording_enabled(True, run_id=activated.id)
+            logger.info("Activated monitoring session %s (%s) [Occupancy: %s]", activated.session_code, activated.name, occ_ver_status)
+            return activated
 
     def _stop_run_locked(self, note: str = "") -> MonitoringRunOut | None:
         if self._active_run is None:
@@ -272,7 +534,17 @@ class VaultSystemCoordinator:
         for worker in self.workers.values():
             worker.set_recording_enabled(False, run_id=None)
         stopped = self.db.stop_monitoring_run(run_id, note=note)
+        for cam in self.camera_manager.get_all_camera_statuses(only_configured=True):
+            self.db.log_camera_connection(
+                camera_id=cam.id,
+                camera_name=cam.name,
+                event_type="SESSION_END",
+                new_status=cam.connection_status.value,
+                run_id=run_id,
+                detail="Session completed",
+            )
         self._active_run = None
+        self.session_labels.begin(None)
         self.alert_manager.set_active_run(None)
         self.event_manager.set_active_run(None)
         self.occupancy_engine.stop_active_run()
@@ -280,7 +552,7 @@ class VaultSystemCoordinator:
         return stopped
 
     def stop_monitoring_session(self, note: str = "") -> MonitoringRunOut | None:
-        """Stop the active monitoring session cleanly without merging into future sessions."""
+        """Stop the active monitoring session cleanly without fabricating exits or merging runs."""
         with self._session_lock:
             return self._stop_run_locked(note=note)
 
@@ -293,9 +565,27 @@ class VaultSystemCoordinator:
             "active_run": active,
             "display_run": display,
             "require_manual_session": self.config.require_manual_session,
+            "interrupted_sessions": self.interrupted_sessions_on_startup,
         }
 
     def _on_camera_status_change(self, camera_id: int, status: ConnectionStatus, error: str) -> None:
+        cam = self.camera_manager.get_camera_status(camera_id)
+        cam_name = cam.name if cam else f"Camera {camera_id:02d}"
+        prev = self._last_cam_statuses.get(camera_id)
+        self._last_cam_statuses[camera_id] = status
+        eff_run_id = self._active_run.id if self._active_run is not None else None
+        if hasattr(self, "db") and prev != status:
+            self.db.log_camera_connection(
+                camera_id=camera_id,
+                camera_name=cam_name,
+                event_type=status.value,
+                previous_status=prev.value if prev else "",
+                new_status=status.value,
+                run_id=eff_run_id,
+                detail=error or status.value,
+            )
+        if hasattr(self, "tamper_detector"):
+            self.tamper_detector.update_connection_status(camera_id, status)
         if status in (ConnectionStatus.RECONNECTING, ConnectionStatus.ERROR):
             if camera_id not in self._disconnect_since:
                 self._disconnect_since[camera_id] = time.monotonic()
@@ -304,10 +594,11 @@ class VaultSystemCoordinator:
             self._was_disconnected_alerted.discard(camera_id)
         elif status == ConnectionStatus.CONNECTED:
             self._disconnect_since.pop(camera_id, None)
+            if self.config.require_manual_session and eff_run_id is None:
+                self._was_disconnected_alerted.discard(camera_id)
+                return
             if camera_id in self._was_disconnected_alerted:
                 self._was_disconnected_alerted.discard(camera_id)
-                cam = self.camera_manager.get_camera_status(camera_id)
-                cam_name = cam.name if cam else f"Camera {camera_id}"
                 self.alert_manager.emit_alert(
                     category=AlertCategory.CAMERA_RECONNECTED,
                     severity=AlertSeverity.INFO,
@@ -316,14 +607,25 @@ class VaultSystemCoordinator:
                     camera_id=camera_id,
                     dedup_key=f"cam_reconn_{camera_id}",
                     dedup_window_sec=5.0,
+                    run_id=eff_run_id,
                 )
 
     def _housekeeping_loop(self) -> None:
         while not self._housekeeping_stop.is_set():
             try:
-                self.occupancy_engine.check_periodic_rules()
-                self.rule_engine.evaluate(self.occupancy_engine.get_summary(),
-                                          run_id=self._active_run.id if self._active_run else None)
+                if self.config.require_manual_session and self._active_run is None:
+                    self._housekeeping_stop.wait(1)
+                    continue
+                with self._session_lock:
+                    if self.config.require_manual_session and self._active_run is None:
+                        continue
+                    self.occupancy_engine.check_periodic_rules()
+                    if self.vault_ids or self.outside_ids:
+                        self.rule_engine.evaluate(
+                            self.occupancy_engine.get_summary(),
+                            camera_id=min(self.vault_ids or self.outside_ids),
+                            run_id=self._active_run.id if self._active_run else None,
+                        )
                 if self.config.rfid_mode != "disabled":
                     self.rfid_manager.check_pending_timeouts()
                     self.rfid_manager.poll_adapter()
@@ -335,6 +637,18 @@ class VaultSystemCoordinator:
                         cam = self.camera_manager.get_camera_status(cam_id)
                         if cam and cam.connection_status in (ConnectionStatus.RECONNECTING, ConnectionStatus.ERROR):
                             self._was_disconnected_alerted.add(cam_id)
+                            eff_run = self._active_run.id if self._active_run else None
+                            if self.rule_engine.settings.camera_offline_enabled:
+                                self.rule_engine.record_policy_event(
+                                    "Camera Offline",
+                                    f"{cam.name} lost RTSP stream ({cam.last_error or 'reconnecting'}).",
+                                    severity=AlertSeverity.CRITICAL,
+                                    run_id=eff_run,
+                                    camera_id=cam_id,
+                                    camera_name=cam.name,
+                                    dedup_key=f"cam_offline_{cam_id}",
+                                    dedup_window_sec=30.0,
+                                )
                             self.alert_manager.emit_alert(
                                 category=AlertCategory.CAMERA_DISCONNECTED,
                                 severity=AlertSeverity.CRITICAL,
@@ -343,6 +657,7 @@ class VaultSystemCoordinator:
                                 camera_id=cam_id,
                                 dedup_key=f"cam_disc_{cam_id}",
                                 dedup_window_sec=30.0,
+                                run_id=eff_run,
                             )
             except Exception:
                 logger.exception("Housekeeping tick failed")

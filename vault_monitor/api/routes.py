@@ -11,7 +11,13 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from vault_monitor.config import get_hardware_summary
-from vault_monitor.events.export_utils import records_to_csv_bytes, records_to_excel_xml_bytes
+from vault_monitor.events.analytics_service import ReportFilter, ReportsAnalyticsService
+from vault_monitor.events.export_utils import (
+    generate_pdf_report_bytes,
+    records_to_csv_bytes,
+    records_to_excel_xml_bytes,
+    records_to_xlsx_bytes,
+)
 from vault_monitor.models.schemas import (
     Camera2LinesSchema,
     CameraConfigIn,
@@ -76,7 +82,41 @@ def create_router(coordinator: VaultSystemCoordinator) -> APIRouter:
 
     @router.get("/cameras", response_model=list[CameraConfigOut])
     def list_cameras() -> list[CameraConfigOut]:
-        return coordinator.camera_manager.get_all_camera_statuses()
+        return coordinator.camera_manager.get_all_camera_statuses(only_configured=True)
+
+    @router.put("/cameras/count")
+    def set_camera_count(count: int = Query(..., ge=1, le=64)) -> dict[str, int]:
+        eff = coordinator.sync_camera_workers(count)
+        return {"camera_count": eff}
+
+    @router.get("/tampering")
+    def get_tampering_statuses() -> dict[int, dict[str, Any]]:
+        out: dict[int, dict[str, Any]] = {}
+        for cam in coordinator.camera_manager.get_all_camera_statuses(only_configured=True):
+            st = coordinator.tamper_detector.get_state(cam.id)
+            out[cam.id] = {
+                "status": st.status.value,
+                "detail": st.detail,
+                "updated_at": st.updated_at.isoformat(),
+            }
+        return out
+
+    @router.get("/pipeline/stages")
+    def list_pipeline_stages() -> list[dict[str, Any]]:
+        return [
+            {
+                "step": s.step,
+                "key": s.key,
+                "name": s.name,
+                "purpose": s.purpose,
+                "model_name": s.model_name,
+                "model_path": s.model_path,
+                "status": s.status,
+                "load_state": s.load_state,
+                "enabled": s.enabled,
+            }
+            for s in coordinator.pipeline_controller.get_stage_snapshots()
+        ]
 
     @router.get("/cameras/{camera_id}", response_model=CameraConfigOut)
     def get_camera(camera_id: int) -> CameraConfigOut:
@@ -89,7 +129,7 @@ def create_router(coordinator: VaultSystemCoordinator) -> APIRouter:
     def update_camera(camera_id: int, payload: CameraConfigIn) -> CameraConfigOut:
         if payload.id != camera_id:
             payload.id = camera_id
-        return coordinator.camera_manager.save_and_apply_camera(payload)
+        return coordinator.configure_camera(payload, apply=True)
 
     @router.post("/cameras/{camera_id}/test", response_model=RTSPTestResponse)
     def test_camera_rtsp(camera_id: int, req: RTSPTestRequest) -> RTSPTestResponse:
@@ -238,6 +278,31 @@ def create_router(coordinator: VaultSystemCoordinator) -> APIRouter:
         stopped = coordinator.stop_monitoring_session()
         return {"stopped": stopped is not None, "run": stopped}
 
+    @router.get("/monitoring-runs/{run_id}/detail")
+    def get_monitoring_run_detail(run_id: int) -> dict[str, Any]:
+        detail = ReportsAnalyticsService(coordinator).get_session_detail(run_id)
+        if not detail:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return detail
+
+    @router.post("/monitoring-runs/{run_id}/verify-occupancy")
+    def verify_run_occupancy(
+        run_id: int,
+        carry_forward_ids: list[int] = Query(default=[]),
+        close_ids: list[int] = Query(default=[]),
+    ) -> Any:
+        updated = coordinator.verify_occupancy_operator(run_id, carry_forward_ids, close_ids)
+        if not updated:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return updated
+
+    @router.post("/monitoring-runs/{run_id}/resolve-interrupted")
+    def resolve_interrupted_run(run_id: int, close_as_completed: bool = True) -> Any:
+        res = coordinator.db.resolve_interrupted_run(run_id, close_as_completed=close_as_completed)
+        if not res:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return res
+
     # ---------- Occupancy, Events & Sessions ----------
 
     @router.get("/occupancy")
@@ -363,18 +428,62 @@ def create_router(coordinator: VaultSystemCoordinator) -> APIRouter:
         coordinator.db.vacuum_database()
         return coordinator.db.get_db_stats()
 
-    # ---------- Reports Export ----------
+    # ---------- Reports & Analytics ----------
+
+    @router.get("/reports/analytics")
+    def get_reports_analytics(
+        date_preset: str = "All Dates",
+        date_from: str | None = None,
+        date_to: str | None = None,
+        run_id: int | None = None,
+        camera_id: int | None = None,
+        person_id: int | None = None,
+        session_status: str | None = None,
+        severity: str | None = None,
+    ) -> dict[str, Any]:
+        svc = ReportsAnalyticsService(coordinator)
+        flt = ReportFilter(
+            date_preset=date_preset,
+            date_from=date_from,
+            date_to=date_to,
+            session_scope="Specific Session" if run_id is not None else "All Sessions",
+            run_id=run_id,
+            camera_id=camera_id,
+            person_id=person_id,
+            session_status=session_status,
+            severity=severity,
+        )
+        return {
+            "kpis": svc.get_summary_kpis(flt),
+            "sessions": svc.get_session_history_rows(flt),
+            "entry_exit": svc.get_entry_exit_rows(flt),
+            "occupancy": svc.get_occupancy_report(flt),
+            "person_activity": svc.get_person_activity_report(flt),
+            "camera_health": svc.get_camera_health_report(flt),
+            "camera_tampering": svc.get_camera_tampering_report(flt),
+            "suspicious_activity": svc.get_suspicious_activity_report(flt),
+        }
 
     @router.get("/reports/export")
     def export_report(
-        kind: str = Query("sessions", pattern="^(events|sessions)$"),
-        fmt: str = Query("csv", pattern="^(csv|json|excel)$"),
+        kind: str = Query("sessions", pattern="^(events|sessions|analytics)$"),
+        fmt: str = Query("csv", pattern="^(csv|json|excel|xlsx|pdf)$"),
         date_from: str | None = None,
         date_to: str | None = None,
         run_id: int | None = None,
     ) -> Response:
+        svc = ReportsAnalyticsService(coordinator)
+        flt = ReportFilter(
+            date_preset="Custom Date Range" if (date_from or date_to) else "All Dates",
+            date_from=date_from,
+            date_to=date_to,
+            session_scope="Specific Session" if run_id is not None else "All Sessions",
+            run_id=run_id,
+        )
         if kind == "events":
             items = [e.model_dump(mode="json") for e in coordinator.db.list_events(date_from=date_from, date_to=date_to, run_id=run_id, limit=2000)]
+        elif kind == "analytics":
+            items = svc.get_entry_exit_rows(flt)
         else:
             items = [s.model_dump(mode="json") for s in coordinator.db.list_sessions(date_from=date_from, date_to=date_to, run_id=run_id, limit=2000)]
 
@@ -386,6 +495,32 @@ def create_router(coordinator: VaultSystemCoordinator) -> APIRouter:
                 content=data,
                 media_type="application/vnd.ms-excel",
                 headers={"Content-Disposition": f"attachment; filename=vault_{kind}_report.xls"},
+            )
+        if fmt == "xlsx":
+            sheets = {
+                "Session_History": svc.get_session_history_rows(flt),
+                "Entry_Exit": svc.get_entry_exit_rows(flt),
+                "Camera_Health": svc.get_camera_health_report(flt),
+                "Tampering": svc.get_camera_tampering_report(flt),
+                "Suspicious_Activity": svc.get_suspicious_activity_report(flt),
+            }
+            data = records_to_xlsx_bytes(sheets, metadata={"Kind": kind, "Session": run_id or "All"})
+            return Response(
+                content=data,
+                media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                headers={"Content-Disposition": f"attachment; filename=vaultguard_{kind}_report.xlsx"},
+            )
+        if fmt == "pdf":
+            data = generate_pdf_report_bytes(
+                report_title=f"{kind.title()} Security Report",
+                metadata={"Session": f"SESS-{run_id:04d}" if run_id else "All Sessions"},
+                kpis=svc.get_summary_kpis(flt),
+                sections=[("Records", items)],
+            )
+            return Response(
+                content=data,
+                media_type="application/pdf",
+                headers={"Content-Disposition": f"attachment; filename=vaultguard_{kind}_report.pdf"},
             )
 
         data = records_to_csv_bytes(items)

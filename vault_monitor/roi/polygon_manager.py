@@ -14,6 +14,7 @@ from vault_monitor.models.schemas import (
     PolygonPoint,
     PolygonROISchema,
     ROIConfigSchema,
+    ROIZoneItem,
     VirtualLineSchema,
 )
 
@@ -166,12 +167,29 @@ class PolygonROIManager:
             pts = _clean_pts(cfg.polygon_points)
             in_pts = _clean_pts(cfg.inside_region)
             out_pts = _clean_pts(cfg.outside_region)
+            clean_zones: list[ROIZoneItem] = []
+            for z in getattr(cfg, "zones", []):
+                zpts = _clean_pts(z.points)
+                zdx, zdy = normalize_direction(z.direction_dx, z.direction_dy)
+                clean_zones.append(
+                    ROIZoneItem(
+                        id=z.id,
+                        name=z.name.strip() or z.id,
+                        category=z.category,
+                        shape=z.shape if z.shape in ("POLYGON", "RECTANGLE") else "POLYGON",
+                        points=zpts,
+                        enabled=bool(z.enabled),
+                        direction_dx=zdx,
+                        direction_dy=zdy,
+                        full_body_required=bool(z.full_body_required),
+                    )
+                )
             en = _clean_ln(cfg.entry_line, "ENTRY_LINE")
             ex = _clean_ln(cfg.exit_line, "EXIT_LINE")
             ou = _clean_ln(cfg.outer_line, "OUTER_LINE")
             inn = _clean_ln(cfg.inner_line, "INNER_LINE")
             has_lines = bool(ou or inn or en or ex)
-            rtype = "COMBINED" if (len(pts) >= 3 and has_lines) else ("DUAL_LINES" if has_lines else "POLYGON")
+            rtype = "COMBINED" if ((len(pts) >= 3 or len(clean_zones) > 0) and has_lines) else ("DUAL_LINES" if has_lines else "POLYGON")
             dx, dy = normalize_direction(cfg.entry_direction_dx, cfg.entry_direction_dy)
             clean = ROIConfigSchema(
                 camera_id=cfg.camera_id,
@@ -179,6 +197,7 @@ class PolygonROIManager:
                 polygon_points=pts,
                 inside_region=in_pts,
                 outside_region=out_pts,
+                zones=clean_zones,
                 entry_line=en,
                 exit_line=ex,
                 outer_line=ou,

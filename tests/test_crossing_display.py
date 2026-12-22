@@ -23,14 +23,21 @@ def qt_app():
 def test_both_dashboard_canvases_paint_the_identity_and_track(tmp_path, qt_app):
     from PySide6.QtCore import QRectF
     from PySide6.QtGui import QImage, QPainter
-    from vault_monitor.ui.views.dashboard_view import DashboardView
+    from vault_monitor.ui.views.dashboard_view import CameraFullScreenDialog, DashboardView
+
+    polygon_calls = []
 
     class CapturingPainter(QPainter):
         def drawText(self, rect, flags, text):
             labels.append(text)
             super().drawText(rect, flags, text)
 
-    dashboard = DashboardView(_make_coord(tmp_path))
+        def drawPolygon(self, *args, **kwargs):
+            polygon_calls.append(args)
+            super().drawPolygon(*args, **kwargs)
+
+    coord = _make_coord(tmp_path)
+    dashboard = DashboardView(coord)
     frame = np.zeros((320, 640, 3), np.uint8)
     image = QImage(640, 320, QImage.Format_RGB32)
     labels = []
@@ -42,10 +49,25 @@ def test_both_dashboard_canvases_paint_the_identity_and_track(tmp_path, qt_app):
         canvas.set_frame(frame, tracked=[p])
         with CapturingPainter(image) as painter:
             canvas._paint_tracks(painter, QRectF(0, 0, 640, 320))
-            assert labels[-1] == "Person 7 | T31 | Entering | Sim 0.93"
+            assert labels[-1] == "Person 7"
             p.identity_label = "Unknown"
             canvas._paint_tracks(painter, QRectF(0, 0, 640, 320))
-            assert labels[-1] == "Unknown | T31 | Entering"
+            assert labels[-1] == "Unknown (Track 31)"
+    assert polygon_calls == []
+
+    # Double-clicking camera opens detailed view with full tracking/state info (still no segmentation contours)
+    fs = CameraFullScreenDialog(2, coord, show_overlays=True)
+    p = TrackedPerson(2, 31, (410, 22, 620, 295), .96,
+                      identity_label="Person 7", identity_score=.93,
+                      identity_contours=[[[420, 35], [610, 46], [515, 290]]],
+                      activity_status=ActivityStatus.ENTERING_VAULT.value)
+    fs.canvas.set_frame(frame, tracked=[p])
+    with CapturingPainter(image) as painter:
+        fs.canvas._paint_tracks(painter, QRectF(0, 0, 640, 320))
+        assert labels[-1].startswith("Person 7 | T31 |")
+        assert "Sim 0.93" in labels[-1]
+    assert polygon_calls == []
+    fs.close()
     dashboard.close()
 
 

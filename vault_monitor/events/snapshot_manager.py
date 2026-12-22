@@ -7,7 +7,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
@@ -22,9 +22,15 @@ logger = logging.getLogger(__name__)
 class SnapshotCaptureManager:
     """Captures and organizes untouched original camera frames for confirmed events."""
 
-    def __init__(self, snapshots_root: Path, config: SnapshotConfig | None = None) -> None:
+    def __init__(
+        self,
+        snapshots_root: Path,
+        config: SnapshotConfig | None = None,
+        is_capture_enabled: Callable[[], bool] | None = None,
+    ) -> None:
         self.snapshots_root = snapshots_root
         self.config = config or SnapshotConfig()
+        self.is_capture_enabled = is_capture_enabled
         self.snapshots_root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._captured_keys: dict[str, None] = {}
@@ -52,6 +58,8 @@ class SnapshotCaptureManager:
         snapshot_time: datetime | None = None,
     ) -> str | None:
         """Save the original camera frame for a confirmed crossing event; skip uncertain/duplicate events."""
+        if self.is_capture_enabled is not None and not self.is_capture_enabled():
+            return None
         if event_status != EventStatus.CONFIRMED:
             return None
         if frame is None or frame.size == 0:
@@ -124,6 +132,8 @@ class SnapshotCaptureManager:
         run_id: int | None = None,
     ) -> str | None:
         """Save cropped reference image for a tracked person identity card (kept separate from event snapshots)."""
+        if self.is_capture_enabled is not None and not self.is_capture_enabled():
+            return None
         if crop_bgr is None or crop_bgr.size == 0:
             return None
         refs_dir = self.snapshots_root / "person_refs"
@@ -196,6 +206,8 @@ class SnapshotCaptureManager:
         prefix: str | None = None,
     ) -> dict[str, str | None]:
         """Store isolated person crop, binary mask, and optional best frame outside snapshot gallery folders."""
+        if self.is_capture_enabled is not None and not self.is_capture_enabled():
+            return {"isolated_image_path": None, "mask_path": None, "best_snapshot_path": None}
         date_str = timestamp.strftime("%Y-%m-%d")
         out_dir = self.snapshots_root / "identity_assets" / date_str
         tag = f"{prefix}{suffix}" if prefix else f"evt_{event_id}{suffix}"

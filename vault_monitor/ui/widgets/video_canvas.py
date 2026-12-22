@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 import cv2
@@ -18,6 +19,7 @@ from vault_monitor.models.schemas import (
     PolygonPoint,
     PolygonROISchema,
     ROIConfigSchema,
+    ROIZoneItem,
     TrackedPerson,
     VirtualLineSchema,
 )
@@ -35,6 +37,40 @@ _DOORWAY_ACTIONS = {
     ActivityStatus.EXITING_VAULT.value: "Exiting",
     ActivityStatus.EXITED_VAULT.value: "Exited",
 }
+
+_PERSON_ID_RE = re.compile(r"^\s*person\s*0*(\d+)\b", re.IGNORECASE)
+
+_PERSON_PALETTE = (
+    "#3fb950",  # Person 1: Emerald Green
+    "#58a6ff",  # Person 2: Sky Blue
+    "#d2a8ff",  # Person 3: Lavender Purple
+    "#f0883e",  # Person 4: Amber Orange
+    "#39c5cf",  # Person 5: Cyan
+    "#ff7b72",  # Person 6: Coral Red
+    "#7ee787",  # Person 7: Mint Green
+    "#a5d6ff",  # Person 8: Ice Blue
+    "#ffa657",  # Person 9: Warm Peach
+    "#ff9bce",  # Person 10: Rose Pink
+)
+_UNCONFIRMED_BOX_COLOR = "#e3b341"
+
+
+def parse_person_number(identity_label: str | None) -> int | None:
+    """Extract permanent person number from labels like 'Person 1' or 'PERSON 01 | ...'."""
+    if not identity_label:
+        return None
+    m = _PERSON_ID_RE.match(identity_label)
+    if not m:
+        return None
+    num = int(m.group(1))
+    return num if num > 0 else None
+
+
+def identity_box_color(person_num: int | None) -> QColor:
+    """Return a consistent high-contrast color per permanent person identity."""
+    if person_num is not None:
+        return QColor(_PERSON_PALETTE[(person_num - 1) % len(_PERSON_PALETTE)])
+    return QColor(_UNCONFIRMED_BOX_COLOR)
 
 
 class VideoCanvas(QWidget):
@@ -70,8 +106,12 @@ class VideoCanvas(QWidget):
         self._status_banner: str = ""
 
         # Editor mode: "POLYGON" or "LINES" (all overlays remain visible)
-        self._editor_mode: str = "POLYGON"
-        self._active_poly_target: str = "DOORWAY"  # "DOORWAY" | "INSIDE" | "OUTSIDE"
+        self._editor_mode: str = "POLYGON"  # "POLYGON" | "RECTANGLE" | "LINES"
+        self._active_poly_target: str = "DOORWAY"  # "DOORWAY" | "INSIDE" | "OUTSIDE" | "CUSTOM"
+        self._rect_start_pt: PolygonPoint | None = None
+        self._rect_end_pt: PolygonPoint | None = None
+        self._custom_zones: list[ROIZoneItem] = []
+        self._active_custom_zone_id: str | None = None
 
         # Polygon interactive editing state
         self._drawing_active: bool = False
@@ -160,13 +200,23 @@ class VideoCanvas(QWidget):
             return self._inside_region_pts
         if self._active_poly_target == "OUTSIDE":
             return self._outside_region_pts
+        if self._active_poly_target == "CUSTOM":
+            z = self._get_active_custom_zone()
+            return z.points if z is not None else self._draft_points
         return self._draft_points
+
+    def _get_active_custom_zone(self) -> ROIZoneItem | None:
+        if self._active_custom_zone_id is None:
+            return None
+        return next((z for z in self._custom_zones if z.id == self._active_custom_zone_id), None)
 
     def _set_active_poly_closed(self, val: bool) -> None:
         if self._active_poly_target == "INSIDE":
             self._inside_closed = val
         elif self._active_poly_target == "OUTSIDE":
             self._outside_closed = val
+        elif self._active_poly_target == "CUSTOM":
+            self._polygon_closed = val
         else:
             self._polygon_closed = val
 
@@ -175,12 +225,36 @@ class VideoCanvas(QWidget):
             return self._inside_closed
         if self._active_poly_target == "OUTSIDE":
             return self._outside_closed
+        if self._active_poly_target == "CUSTOM":
+            z = self._get_active_custom_zone()
+            return bool(z and len(z.points) >= 3)
         return self._polygon_closed
 
     def set_polygon_target(self, target: str) -> None:
-        """target: 'DOORWAY' | 'INSIDE' | 'OUTSIDE'."""
-        self._active_poly_target = target if target in ("DOORWAY", "INSIDE", "OUTSIDE") else "DOORWAY"
+        """target: 'DOORWAY' | 'INSIDE' | 'OUTSIDE' | 'CUSTOM'."""
+        self._active_poly_target = target if target in ("DOORWAY", "INSIDE", "OUTSIDE", "CUSTOM") else "DOORWAY"
         self.set_drawing_mode(True)
+
+    def set_custom_zones(self, zones: list[ROIZoneItem], active_zone_id: str | None = None) -> None:
+        self._custom_zones = [z.model_copy(deep=True) for z in zones]
+        self._active_custom_zone_id = active_zone_id
+        self.update()
+
+    def get_custom_zones(self) -> list[ROIZoneItem]:
+        return [z.model_copy(deep=True) for z in self._custom_zones]
+
+    def start_rectangle_drawing(self, target: str = "DOORWAY") -> None:
+        if self._locked:
+            return
+        self._active_poly_target = target if target in ("DOORWAY", "INSIDE", "OUTSIDE", "CUSTOM") else "DOORWAY"
+        self._editor_mode = "RECTANGLE"
+        self._drawing_active = True
+        self._active_line_target = None
+        self._rect_start_pt = None
+        self._rect_end_pt = None
+        self._active_poly_list().clear()
+        self._set_active_poly_closed(False)
+        self.update()
 
     def load_full_roi_for_editing(self, cfg: ROIConfigSchema) -> None:
         """Load Doorway polygon, Inside/Outside regions, and Outer/Inner/legacy lines together."""
@@ -198,9 +272,13 @@ class VideoCanvas(QWidget):
         self._draft_points = [PolygonPoint(x=p.x, y=p.y) for p in cfg.polygon_points]
         self._inside_region_pts = [PolygonPoint(x=p.x, y=p.y) for p in cfg.inside_region]
         self._outside_region_pts = [PolygonPoint(x=p.x, y=p.y) for p in cfg.outside_region]
+        self._custom_zones = [z.model_copy(deep=True) for z in getattr(cfg, "zones", [])]
+        self._active_custom_zone_id = self._custom_zones[0].id if self._custom_zones else None
         self._polygon_closed = len(self._draft_points) >= 3
         self._inside_closed = len(self._inside_region_pts) >= 3
         self._outside_closed = len(self._outside_region_pts) >= 3
+        self._rect_start_pt = None
+        self._rect_end_pt = None
         self._entry_dx = cfg.entry_direction_dx
         self._entry_dy = cfg.entry_direction_dy
         self._entry_line = cfg.entry_line.model_copy(deep=True) if cfg.entry_line else None
@@ -222,6 +300,7 @@ class VideoCanvas(QWidget):
             polygon_points=[PolygonPoint(x=p.x, y=p.y) for p in self._draft_points],
             inside_region=[PolygonPoint(x=p.x, y=p.y) for p in self._inside_region_pts],
             outside_region=[PolygonPoint(x=p.x, y=p.y) for p in self._outside_region_pts],
+            zones=[z.model_copy(deep=True) for z in self._custom_zones],
             entry_line=self._entry_line.model_copy(deep=True) if self._entry_line else None,
             exit_line=self._exit_line.model_copy(deep=True) if self._exit_line else None,
             outer_line=self._outer_line.model_copy(deep=True) if self._outer_line else None,
@@ -511,6 +590,19 @@ class VideoCanvas(QWidget):
                     return
             return
 
+        # Rectangle drawing mode (click-drag or two clicks)
+        if self._editor_mode == "RECTANGLE" and self._drawing_active:
+            norm_pt = self._widget_to_norm(pos, rect)
+            if not norm_pt:
+                return
+            if self._rect_start_pt is None:
+                self._rect_start_pt = norm_pt
+                self._rect_end_pt = norm_pt
+                self.update()
+            else:
+                self._finalize_rectangle(self._rect_start_pt, norm_pt)
+            return
+
         # Polygon mode
         if self._direction_pick_mode:
             self._dir_drag_start = pos
@@ -536,10 +628,38 @@ class VideoCanvas(QWidget):
                 self.polygon_changed.emit(list(active_pts))
                 self.update()
 
+    def _finalize_rectangle(self, p1: PolygonPoint, p2: PolygonPoint) -> None:
+        x1, x2 = min(p1.x, p2.x), max(p1.x, p2.x)
+        y1, y2 = min(p1.y, p2.y), max(p1.y, p2.y)
+        if (x2 - x1) < 0.01 or (y2 - y1) < 0.01:
+            return
+        rect_pts = [
+            PolygonPoint(x=x1, y=y1),
+            PolygonPoint(x=x2, y=y1),
+            PolygonPoint(x=x2, y=y2),
+            PolygonPoint(x=x1, y=y2),
+        ]
+        target_list = self._active_poly_list()
+        target_list.clear()
+        target_list.extend(rect_pts)
+        self._set_active_poly_closed(True)
+        self._drawing_active = False
+        self._editor_mode = "POLYGON"
+        self._rect_start_pt = None
+        self._rect_end_pt = None
+        self.polygon_changed.emit(list(target_list))
+        self.update()
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if not self.interactive or self._locked:
             return super().mouseMoveEvent(event)
         rect = self._compute_image_rect()
+        if self._editor_mode == "RECTANGLE" and self._drawing_active and self._rect_start_pt is not None:
+            norm_pt = self._widget_to_norm(event.position(), rect)
+            if norm_pt is not None:
+                self._rect_end_pt = norm_pt
+                self.update()
+            return
         if self._editor_mode == "LINES":
             norm_pt = self._widget_to_norm(event.position(), rect)
             if self._active_line_target and self._line_first_pt is not None and norm_pt is not None:
@@ -574,6 +694,13 @@ class VideoCanvas(QWidget):
                 self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._editor_mode == "RECTANGLE" and self._drawing_active and self._rect_start_pt is not None:
+            norm_pt = self._widget_to_norm(event.position(), self._compute_image_rect())
+            if norm_pt is not None and (
+                abs(norm_pt.x - self._rect_start_pt.x) > 0.02 or abs(norm_pt.y - self._rect_start_pt.y) > 0.02
+            ):
+                self._finalize_rectangle(self._rect_start_pt, norm_pt)
+            return
         if self._drag_vertex_idx is not None:
             self._drag_vertex_idx = None
         if self._drag_line_handle is not None:
@@ -653,6 +780,36 @@ class VideoCanvas(QWidget):
                 base_color="#388bfd",
                 zone_label="DOORWAY",
             )
+            cat_colors = {
+                "Entrance": "#22C55E",
+                "Exit": "#EF4444",
+                "Doorway / Crossing": "#3B82F6",
+                "Monitoring Zone": "#38BDF8",
+                "Restricted Zone": "#F59E0B",
+            }
+            for zone in self._custom_zones:
+                if not zone.enabled and zone.id != self._active_custom_zone_id:
+                    continue
+                zcol = cat_colors.get(zone.category, "#38BDF8")
+                is_active = self._active_poly_target == "CUSTOM" and zone.id == self._active_custom_zone_id
+                lbl = f"{zone.name} [{zone.category}]" + ("" if zone.enabled else " (Disabled)")
+                self._paint_polygon(
+                    painter,
+                    rect,
+                    points=zone.points,
+                    closed=len(zone.points) >= 3,
+                    locked=self._locked or (not zone.enabled),
+                    show_handles=is_active,
+                    base_color=zcol,
+                    zone_label=lbl,
+                )
+            if self._editor_mode == "RECTANGLE" and self._rect_start_pt and self._rect_end_pt:
+                p1 = self._norm_to_widget(self._rect_start_pt.x, self._rect_start_pt.y, rect)
+                p2 = self._norm_to_widget(self._rect_end_pt.x, self._rect_end_pt.y, rect)
+                r = QRectF(p1, p2).normalized()
+                painter.setBrush(QColor(59, 130, 246, 40))
+                painter.setPen(QPen(QColor("#3B82F6"), 2.0, Qt.DashLine))
+                painter.drawRect(r)
             self._paint_lines(
                 painter,
                 rect,
@@ -798,44 +955,22 @@ class VideoCanvas(QWidget):
     def _paint_tracks(self, painter: QPainter, rect: QRectF) -> None:
         fw = max(1, self._frame_w)
         fh = max(1, self._frame_h)
+        detailed = self._detailed_overlay or self.interactive
         for p in self._tracked:
             x1, y1, x2, y2 = p.bbox
             tl = self._norm_to_widget(x1 / fw, y1 / fh, rect)
             br = self._norm_to_widget(x2 / fw, y2 / fh, rect)
             box_rect = QRectF(tl, br)
 
-            detailed = self._detailed_overlay or self.interactive
-            if p.crossing_state in (
-                CrossingState.INSIDE,
-                CrossingState.EVENT_REGISTERED,
-                CrossingState.INSIDE_ZONE,
-                CrossingState.FULL_BODY_INSIDE,
-            ):
-                c = QColor("#3fb950")
-            elif p.crossing_state in (CrossingState.EXIT_CONFIRMED, CrossingState.EXIT_EVENT_REGISTERED):
-                c = QColor("#f85149")
-            elif p.crossing_state in (
-                CrossingState.APPROACHING_ENTRY,
-                CrossingState.ENTERING_DOORWAY,
-                CrossingState.APPROACHING_EXIT,
-                CrossingState.EXITING_DOORWAY,
-                CrossingState.ENTERING_POLYGON,
-                CrossingState.APPROACHING,
-            ):
-                c = QColor("#d29922")
-            else:
-                c = QColor("#58a6ff")
+            person_num = parse_person_number(p.identity_label)
+            c = identity_box_color(person_num)
 
             painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(c, 2.0))
+            painter.setPen(QPen(c, 2.2))
             painter.drawRect(box_rect)
 
-            if p.identity_contours:
-                painter.setPen(QPen(QColor("#79e7ee"), 1.5))
-                for contour in p.identity_contours:
-                    points = [self._norm_to_widget(x / fw, y / fh, rect) for x, y in contour]
-                    painter.drawPolygon(QPolygonF(points))
-
+            # Segmentation masks/polygons/contours are intentionally NOT rendered here;
+            # YOLO11n-Seg continues running internally for isolation & OSNet feature extraction.
             if detailed:
                 fx, fy = p.foot_point if p.foot_point != (0.0, 0.0) else ((x1 + x2) * 0.5, y2)
                 fpt = self._norm_to_widget(fx / fw, fy / fh, rect)
@@ -854,22 +989,29 @@ class VideoCanvas(QWidget):
                             self._norm_to_widget(xb / fw, yb / fh, rect),
                         )
 
-            name = p.identity_label or "Unknown"
-            label = f"{name} | T{p.track_id}"
             if detailed:
-                label += f" | {p.crossing_state.value} ({int(p.confidence * 100)}%)"
-            elif p.activity_status in _DOORWAY_ACTIONS:
-                label += f" | {_DOORWAY_ACTIONS[p.activity_status]}"
-            if p.identity_score is not None and not name.startswith("Unknown"):
-                label += f" | Sim {p.identity_score:.2f}"
-            painter.setFont(QFont("Segoe UI", 9, QFont.Bold))
+                base = f"Person {person_num}" if person_num is not None else "Unknown"
+                label = f"{base} | T{p.track_id} | {p.crossing_state.value} ({int(p.confidence * 100)}%)"
+                if person_num is not None and p.identity_score is not None:
+                    label += f" | Sim {p.identity_score:.2f}"
+            else:
+                if person_num is not None:
+                    label = f"Person {person_num}"
+                elif p.track_id and int(p.track_id) > 0:
+                    label = f"Unknown (Track {int(p.track_id)})"
+                else:
+                    label = "Unknown"
+
+            painter.setFont(QFont("Segoe UI", 9 if detailed else 10, QFont.Bold))
             metrics = painter.fontMetrics()
             label = metrics.elidedText(label, Qt.ElideRight, max(0, int(rect.width()) - 10))
-            tw = metrics.horizontalAdvance(label) + 10
-            th = metrics.height() + 4
+            tw = metrics.horizontalAdvance(label) + 12
+            th = metrics.height() + 6
             ly = max(rect.top(), tl.y() - th)
             lx = max(rect.left(), min(tl.x(), rect.right() - tw))
             label_rect = QRectF(lx, ly, tw, th)
-            painter.fillRect(label_rect, QColor(13, 17, 23, 210))
+            painter.fillRect(label_rect, QColor(13, 17, 23, 225))
+            painter.setPen(QPen(c, 1.0))
+            painter.drawRect(label_rect)
             painter.setPen(c)
-            painter.drawText(label_rect.adjusted(5, 0, -5, 0), Qt.AlignVCenter, label)
+            painter.drawText(label_rect.adjusted(6, 0, -6, 0), Qt.AlignVCenter, label)

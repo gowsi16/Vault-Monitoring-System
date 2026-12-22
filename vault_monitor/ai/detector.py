@@ -46,6 +46,7 @@ class HumanDetectionEngine:
         self.models_dir = models_dir
         self._lock = threading.Lock()
         self._predict_lock = threading.Lock()
+        self.inference = threading.local()
         self._det_model: Any = None
         self._backend: str = ""
         self._pose_model: Any = None
@@ -181,7 +182,9 @@ class HumanDetectionEngine:
         """Detect humans (COCO class 0 only) and optionally attach 17 pose keypoints."""
         if frame is None or frame.size == 0:
             return []
+        self.inference.error = None
         if not self._loaded and not self.load_models():
+            self.inference.error = self._load_error or "Model unavailable"
             return []
 
         with self._lock:
@@ -216,6 +219,7 @@ class HumanDetectionEngine:
                     ))
                 return detections
             except Exception as exc:
+                self.inference.error = str(exc)
                 logger.exception("RF-DETR inference failed: %s", exc)
                 return []
 
@@ -245,6 +249,7 @@ class HumanDetectionEngine:
                         verbose=False,
                     )
             else:
+                self.inference.error = str(exc)
                 logger.exception("Detection inference failed")
                 return []
 

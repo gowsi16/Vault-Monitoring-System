@@ -1,8 +1,7 @@
-"""Reusable KPI stat card and status badge widgets."""
+"""Reusable KPI stat card and status badge widgets for VaultGuard AI dark theme."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFrame, QLabel, QVBoxLayout
 
 
@@ -14,7 +13,7 @@ class StatCard(QFrame):
         title: str,
         initial_value: str = "0",
         subtitle: str = "",
-        accent: str = "#388bfd",
+        accent: str = "#3B82F6",
         compact: bool = False,
     ) -> None:
         super().__init__()
@@ -31,7 +30,9 @@ class StatCard(QFrame):
 
         self.title_label = QLabel(title)
         t_sz = "10px" if compact else "11px"
-        self.title_label.setStyleSheet(f"color: #8b949e; font-size: {t_sz}; font-weight: 600; text-transform: uppercase;")
+        self.title_label.setStyleSheet(
+            f"color: #94A3B8; font-size: {t_sz}; font-weight: 700; text-transform: uppercase;"
+        )
 
         self.value_label = QLabel(initial_value)
         self._val_sz = "18px" if compact else "22px"
@@ -39,7 +40,7 @@ class StatCard(QFrame):
 
         self.subtitle_label = QLabel(subtitle)
         s_sz = "10px" if compact else "11px"
-        self.subtitle_label.setStyleSheet(f"color: #8b949e; font-size: {s_sz};")
+        self.subtitle_label.setStyleSheet(f"color: #CBD5E1; font-size: {s_sz};")
         self.subtitle_label.setWordWrap(True)
 
         layout.addWidget(self.title_label)
@@ -56,13 +57,59 @@ class StatCard(QFrame):
 
 
 def status_pill_style(status_text: str) -> str:
-    s = status_text.upper()
-    if s in ("CONNECTED", "VERIFIED", "CONFIRMED", "LOCKED"):
-        bg, fg = "#122d1e", "#3fb950"
-    elif s in ("RECONNECTING", "CONNECTING", "PENDING", "UNCERTAIN", "WARNING", "NEEDS_RECONCILIATION"):
-        bg, fg = "#2d220a", "#d29922"
-    elif s in ("ERROR", "DISCONNECTED", "CRITICAL", "MISSING_RFID", "UNAUTHORIZED", "MISMATCH"):
-        bg, fg = "#331418", "#f85149"
+    """Return consistent dark-surface Green / Yellow / Red / Blue / Grey status pill CSS."""
+    s = status_text.strip().upper()
+    if s in (
+        "CONNECTED",
+        "CONNECTION SUCCESSFUL",
+        "VERIFIED",
+        "CONFIRMED",
+        "LOCKED",
+        "NORMAL",
+        "ONLINE",
+        "RUNNING",
+        "ACTIVE",
+        "LOADED",
+        "ENABLED",
+    ):
+        bg, fg = "#132E24", "#4ADE80"
+    elif s in (
+        "RECONNECTING",
+        "CONNECTING",
+        "TESTING",
+        "LOADING",
+        "RECOVERING",
+        "PENDING",
+        "UNCERTAIN",
+        "WARNING",
+        "SUSPECTED",
+        "SUSPECTED TAMPERING",
+        "VALIDATION REQUIRED",
+        "NEEDS_RECONCILIATION",
+        "INTERRUPTED",
+        "VERIFICATION REQUIRED",
+    ):
+        bg, fg = "#2E2412", "#F59E0B"
+    elif s in (
+        "ERROR",
+        "FAILED",
+        "INITIALIZATION FAILED",
+        "CONNECTION FAILED",
+        "TAMPERING CONFIRMED",
+        "CAMERA DISCONNECTED",
+        "DISCONNECTED",
+        "CRITICAL",
+        "MISSING_RFID",
+        "UNAUTHORIZED",
+        "MISMATCH",
+        "ALERT",
+    ):
+        bg, fg = "#33171D", "#F87171"
+    elif s in ("NOT LOADED", "INFO", "READY", "INITIALIZING", "STOPPING"):
+        bg, fg = "#172A46", "#60A5FA"
     else:
-        bg, fg = "#21262d", "#8b949e"
-    return f"background-color: {bg}; color: {fg}; border: 1px solid {fg}; border-radius: 10px; padding: 2px 8px; font-size: 11px; font-weight: 600;"
+        bg, fg = "#1E293B", "#94A3B8"
+    return (
+        f"background-color: {bg}; color: {fg}; border: 1px solid {fg}; "
+        f"border-radius: 10px; padding: 2px 8px; font-size: 11px; font-weight: 600;"
+    )

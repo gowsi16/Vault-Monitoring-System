@@ -125,6 +125,7 @@ class RTSPStreamHandler:
         target_width: int = 1280,
         target_height: int = 720,
         connection_timeout_sec: float = 5.0,
+        reconnect_interval_sec: float = 3.0,
         on_status_change: Callable[[int, ConnectionStatus, str], None] | None = None,
     ) -> None:
         self.camera_id = camera_id
@@ -134,6 +135,7 @@ class RTSPStreamHandler:
         self.target_width = int(target_width)
         self.target_height = int(target_height)
         self.connection_timeout_sec = max(1.0, float(connection_timeout_sec))
+        self.reconnect_interval_sec = max(0.5, float(reconnect_interval_sec))
         self._on_status_change = on_status_change
 
         self._lock = threading.Lock()
@@ -182,6 +184,8 @@ class RTSPStreamHandler:
         target_height: int,
         connection_timeout_sec: float,
         enabled: bool = True,
+        reconnect_interval_sec: float | None = None,
+        auto_start: bool = True,
     ) -> None:
         self.stop()
         self.camera_name = camera_name
@@ -190,14 +194,16 @@ class RTSPStreamHandler:
         self.target_width = int(target_width)
         self.target_height = int(target_height)
         self.connection_timeout_sec = max(1.0, float(connection_timeout_sec))
+        if reconnect_interval_sec is not None:
+            self.reconnect_interval_sec = max(0.5, float(reconnect_interval_sec))
         with self._lock:
             self._latest_packet = None
-        if enabled and self.rtsp_url:
+        if auto_start and enabled and self.rtsp_url:
             self.start()
         elif not self.rtsp_url:
             self._set_status(ConnectionStatus.UNCONFIGURED, "RTSP URL not configured")
         else:
-            self._set_status(ConnectionStatus.DISCONNECTED, "Camera disabled")
+            self._set_status(ConnectionStatus.DISCONNECTED, "" if enabled else "Camera disabled")
 
     def get_latest_frame(self) -> FramePacket | None:
         with self._lock:
@@ -218,6 +224,8 @@ class RTSPStreamHandler:
         callback_needed = False
         with self._lock:
             if self._status != new_status or (error_msg and error_msg != self._last_error):
+                if new_status != ConnectionStatus.CONNECTED:
+                    self._latest_packet = None
                 self._status = new_status
                 self._last_error = error_msg
                 callback_needed = True
@@ -274,10 +282,12 @@ class RTSPStreamHandler:
             self._run_synthetic_loop()
             return
 
-        backoff = 1.0
+        backoff = max(0.5, float(self.reconnect_interval_sec))
         is_file_source = Path(self.rtsp_url).is_file()
+        attempt = 0
         while not self._stop_event.is_set():
-            status = ConnectionStatus.CONNECTING if backoff == 1.0 else ConnectionStatus.RECONNECTING
+            status = ConnectionStatus.CONNECTING if attempt == 0 else ConnectionStatus.RECONNECTING
+            attempt += 1
             self._set_status(status, "" if status == ConnectionStatus.CONNECTING else self._last_error)
 
             cap_box: list[tuple[cv2.VideoCapture | None, RTSPAuthRelay | None]] = [(None, None)]
@@ -304,7 +314,7 @@ class RTSPStreamHandler:
                     f"Connection timed out after {self.connection_timeout_sec:.1f}s",
                 )
                 self._wait_backoff(backoff)
-                backoff = min(10.0, backoff * 2.0)
+                backoff = min(30.0, max(self.reconnect_interval_sec, backoff * 1.5))
                 continue
 
             self._cap, self._relay = cap_box[0]
@@ -314,11 +324,11 @@ class RTSPStreamHandler:
                     "Unable to open RTSP/video stream",
                 )
                 self._wait_backoff(backoff)
-                backoff = min(10.0, backoff * 2.0)
+                backoff = min(30.0, max(self.reconnect_interval_sec, backoff * 1.5))
                 continue
 
             # Connected! Reset backoff and read frames
-            backoff = 1.0
+            backoff = max(0.5, float(self.reconnect_interval_sec))
             self._set_status(ConnectionStatus.CONNECTED, "")
             last_good_ts = time.monotonic()
             consecutive_fails = 0

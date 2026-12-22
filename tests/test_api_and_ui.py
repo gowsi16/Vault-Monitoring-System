@@ -134,10 +134,12 @@ def test_pyside6_desktop_ui_headless_smoke(tmp_path) -> None:
     win = VaultMainWindow(coord)
     win.resize(1280, 800)
 
-    # Verify all 7 navigation pages exist and switch cleanly
-    assert win.stack.count() == 7
+    # Verify all 6 VaultGuard AI pages exist and Live Monitoring is default landing page
+    assert win.stack.count() == 6
+    assert win.stack.currentWidget() is win.dashboard_view
     for idx in range(win.stack.count()):
         win._switch_page(idx)
+    win._switch_page(2)  # Switch to ROI Configuration before interactive canvas test
 
     # Test Camera 1 interactive Polygon ROI + ENTRY_LINE drawing & persistence
     canvas = win.polygon_view.canvas
@@ -263,23 +265,25 @@ def test_pyside6_desktop_ui_headless_smoke(tmp_path) -> None:
     qt_app.processEvents()
     assert dash._fullscreen_dialog is None
 
-    # Verify Start / Stop Session buttons create separate non-merged runs & show separately in Reports
+    # Verify Start / End Session buttons create separate non-merged runs & update Session Info header
     dash.btn_start_session.click()
     qt_app.processEvents()
-    assert "RUNNING: Session #1" in dash.session_status_lbl.text()
+    assert "SESS-0001" in dash.session_id_lbl.text()
+    assert dash.session_status_lbl.text() == "Active"
     assert not dash.btn_start_session.isEnabled() and dash.btn_stop_session.isEnabled()
-    dash.btn_stop_session.click()
+    dash._on_stop_session(skip_confirm=True)
     qt_app.processEvents()
-    assert "STOPPED: Session #1" in dash.session_status_lbl.text()
+    assert dash.session_status_lbl.text() == "Completed"
     assert dash.btn_start_session.isEnabled() and not dash.btn_stop_session.isEnabled()
     dash.btn_start_session.click()
     qt_app.processEvents()
-    assert "RUNNING: Session #2" in dash.session_status_lbl.text()
+    assert "SESS-0002" in dash.session_id_lbl.text()
+    assert dash.session_status_lbl.text() == "Active"
 
-    win._switch_page(5)  # Reports & History
-    assert win.reports_view.runs_table.rowCount() >= 2
-    win._switch_page(3)  # Snapshot Gallery
-    assert win.snapshots_view.run_combo.count() >= 3  # All + Session #2 + Session #1
+    runs = coord.db.list_monitoring_runs()
+    assert len(runs) >= 2
+    snaps = coord.db.list_snapshots()
+    assert isinstance(snaps, list)
 
     win.close()
     qt_app.processEvents()

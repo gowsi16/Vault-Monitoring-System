@@ -496,7 +496,7 @@ class InsideLineCrossingEngine:
             person.location_status = LocationStatus.OUTSIDE.value
             if dist_outer <= near_roi_dist:
                 person.activity_status = ActivityStatus.NEAR_ENTRANCE.value
-            elif st.frames_seen <= 2 and self.camera_id == 1:
+            elif st.frames_seen <= 2 and self.entry_event_type == EventType.OUTSIDE_ENTRY:
                 person.activity_status = ActivityStatus.PERSON_DETECTED.value
             else:
                 person.activity_status = ActivityStatus.OUTSIDE_VAULT.value
@@ -752,7 +752,7 @@ class InsideLineCrossingEngine:
                         person.location_status = LocationStatus.OUTSIDE.value
                         person.activity_status = (
                             ActivityStatus.PERSON_DETECTED.value
-                            if self.camera_id == 1
+                            if self.entry_event_type == EventType.OUTSIDE_ENTRY
                             else ActivityStatus.OUTSIDE_VAULT.value
                         )
                 elif person.crossing_state == CrossingState.INSIDE:
@@ -762,7 +762,7 @@ class InsideLineCrossingEngine:
                     person.location_status = LocationStatus.OUTSIDE.value
                     person.activity_status = (
                         ActivityStatus.PERSON_DETECTED.value
-                        if self.camera_id == 1
+                        if self.entry_event_type == EventType.OUTSIDE_ENTRY
                         else ActivityStatus.OUTSIDE_VAULT.value
                     )
             return tracked_persons, []

@@ -67,6 +67,7 @@ class PersonActivityModel(PersonBase):
     """Chronological movement activity timeline per person / live track."""
 
     __tablename__ = "person_activities"
+    run_id = Column(Integer, nullable=True, index=True)
 
     activity_id = Column(Integer, primary_key=True, autoincrement=True)
     person_id = Column(Integer, ForeignKey("persons.person_id"), nullable=True, index=True)
@@ -84,6 +85,7 @@ class PersonObservationModel(PersonBase):
     """Individual captured person observations with masks, cutouts, bbox, embedding, and attributes."""
 
     __tablename__ = "person_observations"
+    run_id = Column(Integer, nullable=True, index=True)
 
     observation_id = Column(Integer, primary_key=True, autoincrement=True)
     person_id = Column(Integer, ForeignKey("persons.person_id"), nullable=True, index=True)
@@ -245,6 +247,10 @@ class PersonIdentityDB:
 
     def _run_migrations(self, engine) -> None:
         with engine.begin() as conn:
+            for table in ("person_activities", "person_observations"):
+                columns = {r[1] for r in conn.execute(text(f"PRAGMA table_info({table})"))}
+                if columns and "run_id" not in columns:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN run_id INTEGER"))
             cols = {r[1] for r in conn.execute(text("PRAGMA table_info(persons)")).fetchall()}
             for col_name, ddl in (
                 ("latest_snapshot_path", "TEXT"),
@@ -329,6 +335,7 @@ class PersonIdentityDB:
                 emb = []
         return {
             "observation_id": row.observation_id,
+            "run_id": row.run_id,
             "person_id": row.person_id,
             "camera_id": row.camera_id,
             "camera_name": row.camera_name,
@@ -519,9 +526,11 @@ class PersonIdentityDB:
         quality_score: float,
         similarity_score: float,
         verification_status: str,
+        run_id: int | None = None,
     ) -> dict[str, Any]:
         with self._lock, self._session_factory() as db:
             row = PersonObservationModel(
+                run_id=run_id,
                 person_id=person_id,
                 camera_id=camera_id,
                 camera_name=camera_name,
@@ -555,9 +564,12 @@ class PersonIdentityDB:
         camera_id: int | None = None,
         include_embedding: bool = False,
         limit: int = 200,
+        run_id: int | None = None,
     ) -> list[dict[str, Any]]:
         with self._lock, self._session_factory() as db:
             q = db.query(PersonObservationModel)
+            if run_id is not None:
+                q = q.filter(PersonObservationModel.run_id == run_id)
             if person_id is not None:
                 q = q.filter(PersonObservationModel.person_id == person_id)
             if camera_id is not None:
@@ -598,6 +610,7 @@ class PersonIdentityDB:
         activity_status: str,
         description: str,
         update_location: bool = False,
+        run_id: int | None = None,
     ) -> dict[str, Any] | None:
         """Append a chronological movement activity entry cleanly without flooding duplicate states."""
         with self._lock, self._session_factory() as db:
@@ -605,6 +618,7 @@ class PersonIdentityDB:
                 db.query(PersonActivityModel)
                 .filter(
                     PersonActivityModel.person_id == person_id if person_id is not None else PersonActivityModel.person_id.is_(None),
+                    PersonActivityModel.run_id == run_id,
                     PersonActivityModel.camera_id == camera_id,
                     PersonActivityModel.track_id == int(track_id),
                 )
@@ -620,6 +634,7 @@ class PersonIdentityDB:
                 return None
 
             row = PersonActivityModel(
+                run_id=run_id,
                 person_id=person_id,
                 person_label=person_label or "UNCERTAIN",
                 camera_id=camera_id,
@@ -658,15 +673,19 @@ class PersonIdentityDB:
         self,
         person_id: int | None = None,
         limit: int = 150,
+        run_id: int | None = None,
     ) -> list[dict[str, Any]]:
         with self._lock, self._session_factory() as db:
             q = db.query(PersonActivityModel)
+            if run_id is not None:
+                q = q.filter(PersonActivityModel.run_id == run_id)
             if person_id is not None:
                 q = q.filter(PersonActivityModel.person_id == person_id)
             rows = q.order_by(desc(PersonActivityModel.timestamp), desc(PersonActivityModel.activity_id)).limit(limit).all()
             return [
                 {
                     "activity_id": r.activity_id,
+                    "run_id": r.run_id,
                     "person_id": r.person_id,
                     "person_label": r.person_label,
                     "camera_id": r.camera_id,

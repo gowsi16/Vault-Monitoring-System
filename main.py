@@ -59,11 +59,29 @@ def main() -> int:
     api_thread.start()
 
     from PySide6.QtWidgets import QApplication
+    from vault_monitor.ui.branding import (
+        APP_NAME,
+        APP_ORGANIZATION,
+        APP_WINDOW_TITLE,
+        get_vaultguard_icon,
+    )
+    from vault_monitor.ui.dialogs import VaultGuardSplashScreen
     from vault_monitor.ui.main_window import VaultMainWindow
 
     qt_app = QApplication(sys.argv)
+    qt_app.setApplicationName(APP_NAME)
+    qt_app.setApplicationDisplayName(APP_WINDOW_TITLE)
+    qt_app.setOrganizationName(APP_ORGANIZATION)
+    qt_app.setWindowIcon(get_vaultguard_icon())
+
+    splash = VaultGuardSplashScreen("Loading AI detection, tracking & security console...")
+    splash.show()
+    qt_app.processEvents()
+
     window = VaultMainWindow(coordinator=coordinator)
-    window.show()
+    window.showFullScreen()
+    splash.close()
+    splash.deleteLater()
     exit_code = qt_app.exec()
 
     uv_server.should_exit = True

@@ -379,28 +379,36 @@ def test_coordinator_api_and_ui_integration(tmp_path) -> None:
 
     win = VaultMainWindow(coordinator=coord)
     try:
-        assert win.stack.count() == 7
+        from vault_monitor.ui.views.snapshots_view import SnapshotsView
+        from vault_monitor.ui.views.reports_view import ReportsView
+
+        assert win.stack.count() == 6
+        assert win.stack.currentWidget() is win.dashboard_view
         win.dashboard_view.refresh_data()
-        win.snapshots_view.refresh_gallery()
-        win.reports_view.refresh_data()
+        snap_view = SnapshotsView(coord)
+        rep_view = ReportsView(coord)
+        snap_view.refresh_gallery()
+        rep_view.refresh_data()
         assert win.dashboard_view.person_cards.isHidden() is True
         assert win.dashboard_view.tracking_table.parentWidget().isHidden() is True
-        assert win.snapshots_view.tabs.count() == 2
-        assert win.snapshots_view.tabs.tabText(0) == "All Snapshots"
-        assert win.snapshots_view.tabs.tabText(1) == "Persons"
-        assert len(win.snapshots_view._person_cards) == 1
-        win.snapshots_view.open_person_profile(1)
-        assert win.snapshots_view.persons_stack.currentIndex() == 1
-        assert "Person 1" in win.snapshots_view.detail_title_lbl.text()
-        assert win.snapshots_view.obs_history_table.rowCount() >= 1
-        assert win.snapshots_view.person_history_table.rowCount() >= 1
-        assert win.reports_view.tabs.count() == 2
-        assert not hasattr(win.reports_view, "persons_table")
-        assert not hasattr(win.reports_view, "_resolve_selected_report")
-        assert win.reports_view.identity_report_table.rowCount() == len(
+        assert snap_view.tabs.count() == 2
+        assert snap_view.tabs.tabText(0) == "All Snapshots"
+        assert snap_view.tabs.tabText(1) == "Persons"
+        assert len(snap_view._person_cards) == 1
+        snap_view.open_person_profile(1)
+        assert snap_view.persons_stack.currentIndex() == 1
+        assert "Person 1" in snap_view.detail_title_lbl.text()
+        assert snap_view.obs_history_table.rowCount() >= 1
+        assert snap_view.person_history_table.rowCount() >= 1
+        assert rep_view.tabs.count() == 9
+        assert hasattr(rep_view, "person_summary_table")
+        assert hasattr(rep_view, "runs_table")
+        assert rep_view.identity_report_table.rowCount() == len(
             [r for r in reports if r["event_type"] in {"VAULT ENTRY", "VAULT EXIT", "OUTSIDE ENTRY", "OUTSIDE EXIT"}]
         )
-        assert win.reports_view.identity_report_table.columnCount() == 12
+        assert rep_view.identity_report_table.columnCount() == 12
+        snap_view.close()
+        rep_view.close()
     finally:
         win.close()
         app_qt.processEvents()

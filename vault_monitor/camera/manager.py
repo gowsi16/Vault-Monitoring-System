@@ -33,29 +33,67 @@ class CameraManager:
         self._init_handlers()
 
     def _init_handlers(self) -> None:
+        cnt = self.db.get_configured_camera_count()
+        self.db.ensure_cameras_up_to(cnt)
         for cam in self.db.get_cameras():
-            resolved = self.db.get_camera_resolved_rtsp(cam.id)
-            if not resolved:
-                continue
+            self._create_or_update_handler(cam.id, auto_start=False)
+
+    def _create_or_update_handler(self, camera_id: int, auto_start: bool = False) -> RTSPStreamHandler | None:
+        resolved = self.db.get_camera_resolved_rtsp(camera_id)
+        if not resolved:
+            return None
+        handler = self._handlers.get(camera_id)
+        if handler is None:
             handler = RTSPStreamHandler(
-                camera_id=cam.id,
-                camera_name=cam.name,
+                camera_id=camera_id,
+                camera_name=resolved["name"],
                 rtsp_url=resolved["rtsp_url"],
-                target_fps=cam.fps,
-                target_width=cam.resolution_width,
-                target_height=cam.resolution_height,
-                connection_timeout_sec=cam.connection_timeout_sec,
+                target_fps=resolved["fps"],
+                target_width=resolved["resolution_width"],
+                target_height=resolved["resolution_height"],
+                connection_timeout_sec=resolved["connection_timeout_sec"],
+                reconnect_interval_sec=resolved["reconnect_interval_sec"],
                 on_status_change=self._handle_status_change,
             )
-            self._handlers[cam.id] = handler
+            self._handlers[camera_id] = handler
+        else:
+            handler.update_config(
+                camera_name=resolved["name"],
+                rtsp_url=resolved["rtsp_url"],
+                target_fps=resolved["fps"],
+                target_width=resolved["resolution_width"],
+                target_height=resolved["resolution_height"],
+                connection_timeout_sec=resolved["connection_timeout_sec"],
+                enabled=resolved["enabled"],
+                reconnect_interval_sec=resolved["reconnect_interval_sec"],
+                auto_start=auto_start,
+            )
+        return handler
+
+    @property
+    def configured_camera_count(self) -> int:
+        return self.db.get_configured_camera_count()
+
+    def set_camera_count(self, count: int) -> int:
+        new_count = self.db.set_configured_camera_count(count)
+        for cid in range(1, new_count + 1):
+            if cid not in self._handlers:
+                self._create_or_update_handler(cid, auto_start=False)
+        for cid, handler in list(self._handlers.items()):
+            if cid > new_count:
+                handler.stop()
+        return new_count
 
     def _handle_status_change(self, camera_id: int, status: ConnectionStatus, error: str) -> None:
         if self._on_status_change:
             self._on_status_change(camera_id, status, error)
 
     def start_all(self) -> None:
-        for cam in self.db.get_cameras():
-            handler = self._handlers.get(cam.id)
+        cnt = self.configured_camera_count
+        for cam in self.db.get_cameras(only_configured=True):
+            if cam.id > cnt:
+                continue
+            handler = self._handlers.get(cam.id) or self._create_or_update_handler(cam.id, auto_start=False)
             if handler and cam.enabled and handler.rtsp_url:
                 handler.start()
 
@@ -64,37 +102,36 @@ class CameraManager:
             handler.stop()
 
     def restart_camera(self, camera_id: int) -> None:
-        handler = self._handlers.get(camera_id)
-        resolved = self.db.get_camera_resolved_rtsp(camera_id)
-        if not handler or not resolved:
-            return
-        handler.update_config(
-            camera_name=resolved["name"],
-            rtsp_url=resolved["rtsp_url"],
-            target_fps=resolved["fps"],
-            target_width=resolved["resolution_width"],
-            target_height=resolved["resolution_height"],
-            connection_timeout_sec=resolved["connection_timeout_sec"],
-            enabled=resolved["enabled"],
-        )
+        self._create_or_update_handler(camera_id, auto_start=True)
 
     def connect_camera(self, camera_id: int) -> CameraConfigOut | None:
         """Explicitly connect/enable a single camera stream independently."""
         cam = self.db.get_camera(camera_id)
-        handler = self._handlers.get(camera_id)
-        if not cam or not handler:
+        if not cam:
             return None
         resolved = self.db.get_camera_resolved_rtsp(camera_id)
         if resolved and resolved["rtsp_url"]:
-            handler.update_config(
-                camera_name=resolved["name"],
-                rtsp_url=resolved["rtsp_url"],
-                target_fps=resolved["fps"],
-                target_width=resolved["resolution_width"],
-                target_height=resolved["resolution_height"],
-                connection_timeout_sec=resolved["connection_timeout_sec"],
-                enabled=True,
-            )
+            if not cam.enabled:
+                self.db.save_camera(
+                    CameraConfigIn(
+                        id=cam.id,
+                        name=cam.name,
+                        role=cam.role,
+                        location=cam.location,
+                        camera_type=cam.camera_type,
+                        ip_address=cam.ip_address,
+                        rtsp_url=resolved["rtsp_url"],
+                        username=cam.username,
+                        keep_existing_password=True,
+                        resolution_width=cam.resolution_width,
+                        resolution_height=cam.resolution_height,
+                        fps=cam.fps,
+                        connection_timeout_sec=cam.connection_timeout_sec,
+                        reconnect_interval_sec=cam.reconnect_interval_sec,
+                        enabled=True,
+                    )
+                )
+            self._create_or_update_handler(camera_id, auto_start=True)
         return self.get_camera_status(camera_id)
 
     def disconnect_camera(self, camera_id: int) -> CameraConfigOut | None:
@@ -103,6 +140,12 @@ class CameraManager:
         if handler:
             handler.stop()
         return self.get_camera_status(camera_id)
+
+    def save_camera_config(self, cfg: CameraConfigIn) -> CameraConfigOut:
+        """Persist camera config cleanly WITHOUT automatically connecting or marking connected."""
+        saved = self.db.save_camera(cfg)
+        self._create_or_update_handler(cfg.id, auto_start=False)
+        return self.get_camera_status(cfg.id) or saved
 
     def save_and_apply_camera(self, cfg: CameraConfigIn) -> CameraConfigOut:
         saved = self.db.save_camera(cfg)
@@ -143,9 +186,9 @@ class CameraManager:
             cam.last_frame_at = tel["last_frame_at"]  # type: ignore[assignment]
         return cam
 
-    def get_all_camera_statuses(self) -> list[CameraConfigOut]:
+    def get_all_camera_statuses(self, only_configured: bool = True) -> list[CameraConfigOut]:
         result: list[CameraConfigOut] = []
-        for cam in self.db.get_cameras():
+        for cam in self.db.get_cameras(only_configured=only_configured):
             st = self.get_camera_status(cam.id)
             if st:
                 result.append(st)

@@ -100,6 +100,10 @@ class AlertManager:
             run_id=eff_run_id,
         )
         logger.warning("[%s/%s] %s - %s", severity.value, category.value, title, message)
+        self.notify(alert)
+        return alert
+
+    def notify(self, alert):
         if self._on_alert:
             try:
                 self._on_alert(alert)

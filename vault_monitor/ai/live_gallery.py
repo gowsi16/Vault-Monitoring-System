@@ -75,6 +75,8 @@ class Gallery:
                 camera INTEGER, track INTEGER, first_seen TEXT, last_seen TEXT,
                 person INTEGER, score REAL);
         """)
+        if "run_id" not in {row[1] for row in self.db.execute("PRAGMA table_info(history)")}:
+            self.db.execute("ALTER TABLE history ADD COLUMN run_id INTEGER")
         self.profiles = {pid: np.frombuffer(blob, np.float32)
                          for pid, blob in self.db.execute("SELECT id,vector FROM profiles")}
         self.accept, self.margin, self.novel = accept, margin, novel
@@ -106,24 +108,35 @@ class Gallery:
             return None, score
         return pid, score
 
-    def doorway_vectors(self, track):
+    def doorway_vectors(self, track, camera=2):
         """Use only the segmented Camera 2 observations, independent of enrollment."""
         with self.lock:
-            samples = self.windows.get((2, track))
+            samples = self.windows.get((camera, track))
             if not samples or len(samples) < (self.options.observations if self.options else 3) or any(s.encoded is None for s in samples):
                 return None
             return np.stack([unit(np.asarray(s.encoded[0], np.float32)) for s in samples])
 
-    def entry_vector(self, track):
-        vectors = self.doorway_vectors(track)
+    def entry_vector(self, track, camera=2):
+        vectors = self.doorway_vectors(track, camera)
         return unit(vectors.mean(axis=0)).tolist() if vectors is not None else None
 
-    def contains_crossing(self, track, timestamp):
+    def contains_crossing(self, track, timestamp, camera=2):
         with self.lock:
-            return any(s.captured == timestamp for s in self.windows.get((2, track), ()))
+            return any(s.captured == timestamp for s in self.windows.get((camera, track), ()))
 
-    def match_visit(self, track, entries):
-        vectors = self.doorway_vectors(track)
+    def get_track_matching_progress(self, camera_id: int, track_id: int) -> tuple[int, int]:
+        """Return (collected_samples, required_samples) for an active camera track."""
+        required = (
+            (self.options.references if camera_id in getattr(self, "outside_ids", {1}) else self.options.observations)
+            if self.options
+            else (5 if camera_id in getattr(self, "outside_ids", {1}) else 3)
+        )
+        with self.lock:
+            window = self.windows.get((camera_id, track_id))
+            return (len(window) if window is not None else 0, required)
+
+    def match_visit(self, track, entries, camera=2):
+        vectors = self.doorway_vectors(track, camera)
         if vectors is None or not entries:
             return None, None
         refs = {sid: np.asarray(value, np.float32) for sid, value in entries.items()}
@@ -135,7 +148,7 @@ class Gallery:
         return sid, score
 
     def decide(self, cam, samples, stamp, first_seen, enroll):
-        required = (self.options.references if cam == 1 else self.options.observations) if self.options else (5 if cam==1 else 3)
+        required = (self.options.references if cam in getattr(self, "outside_ids", {1}) else self.options.observations) if self.options else (5 if cam in getattr(self, "outside_ids", {1}) else 3)
         if len(samples) < required:
             return None, None
         vectors = np.stack([s.vector for s in samples])
@@ -155,7 +168,7 @@ class Gallery:
                 if any(self.rank(unit(s.encoded[0]), deep)[0] != pid for s in samples):
                     return None, score
             return pid, score
-        if cam == 1 and all(s is None or s < self.novel for _, s in votes) and (
+        if cam in getattr(self, "outside_ids", {1}) and all(s is None or s < self.novel for _, s in votes) and (
                 score is None or score < self.novel):
             permanent = enroll(samples) if enroll else None
             pid = self.db.execute("INSERT INTO profiles VALUES(?,?,?,?)",
@@ -169,7 +182,7 @@ class Gallery:
             return pid, None
         return None, score
 
-    def observe(self, cam, tracks, stamp, enroll=None, *, captured=None, blocked=()):
+    def observe(self, cam, tracks, stamp, enroll=None, *, captured=None, blocked=(), run=None):
         """Keep recent good samples on a continuous track. Never vote on a rejected frame."""
         for key in list(self.windows):
             if key[0] == cam and key[1] not in tracks:
@@ -202,8 +215,8 @@ class Gallery:
                     self.db.execute("UPDATE history SET last_seen=?,score=? WHERE rowid=?",
                                     (stamp, score, previous[1]))
                 else:
-                    row = self.db.execute("INSERT INTO history VALUES(?,?,?,?,?,?)",
-                                          (cam, tid, stamp, stamp, pid, score))
+                    row = self.db.execute("INSERT INTO history VALUES(?,?,?,?,?,?,?)",
+                                          (cam, tid, stamp, stamp, pid, score, run))
                     self.history[key] = pid, row.lastrowid, previous[2] if previous else stamp
                 if pid:
                     self.db.execute("UPDATE profiles SET last_seen=max(last_seen,?) WHERE id=?",
@@ -250,8 +263,8 @@ class Gallery:
                     sample.image, camera, next(t for t, s in tracks.items() if s is sample), timestamp, run)
                 deep = unit(np.mean([s.encoded[0] for s in samples], axis=0))
                 row = service.person_db.register_new_person(
-                    timestamp=timestamp, vault_status="OUTSIDE", quality_score=0,
-                    original_snapshot_path=None, best_snapshot_path=reference, mask_path=None,
+                    timestamp=timestamp, vault_status="OUTSIDE", quality_score=0.85 if reference else 0.0,
+                    original_snapshot_path=reference, best_snapshot_path=reference, mask_path=None,
                     isolated_image_path=reference, embedding=deep.tolist(), appearance_features=sample.attributes)
                 return row["person_id"]
 
@@ -271,7 +284,7 @@ class Gallery:
                 return carried
             start = time.perf_counter()
             answers = self.observe(camera, tracks, timestamp.isoformat(), enroll,
-                                   captured=timestamp, blocked=blocked)
+                                   captured=timestamp, blocked=blocked, run=run)
             if self.runtime:
                 self.runtime.measure("matching",start)
             return {tid: (pid, score, tracks[tid]) for tid, (pid, score) in answers.items()}

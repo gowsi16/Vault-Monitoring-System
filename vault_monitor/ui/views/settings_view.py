@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 from vault_monitor.config import get_hardware_summary
 from vault_monitor.models.schemas import SettingsUpdate
 from vault_monitor.pipeline.coordinator import VaultSystemCoordinator
+from vault_monitor.ui.branding import build_page_header
 
 
 class SettingsView(QWidget):
@@ -44,12 +45,14 @@ class SettingsView(QWidget):
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(12)
 
+        root.addWidget(build_page_header("System Settings", "Detection, Tracking, Snapshots, Alerts & Database Maintenance"))
+
         hw = get_hardware_summary()
         hw_lbl = QLabel(
             f"Compute Hardware: PyTorch {hw['torch_version']} | CUDA Available: {hw['cuda_available']} | "
             f"GPU: {hw['gpu_name'] or 'None (CPU Fallback)'}"
         )
-        hw_lbl.setStyleSheet("color: #58a6ff; font-weight: 700; font-size: 13px;")
+        hw_lbl.setStyleSheet("color: #2563EB; font-weight: 700; font-size: 13px;")
         root.addWidget(hw_lbl)
 
         # 1. Detection & Tracking Card
@@ -203,7 +206,7 @@ class SettingsView(QWidget):
         root.addWidget(db_card)
 
         # Save Button
-        save_btn = QPushButton("Save & Apply All Settings")
+        save_btn = QPushButton("Save && Apply All Settings")
         save_btn.setObjectName("PrimaryButton")
         save_btn.setMinimumHeight(38)
         save_btn.clicked.connect(self._save_all)

@@ -1,6 +1,28 @@
-# VaultGuard AI — Two-Camera Vault Room Access & Security Surveillance System
+# VaultGuard AI — Multi-camera vault room monitoring
 
-A modular, locally-running AI surveillance desktop and FastAPI application for monitoring movement between an **Outside Room (Camera 1)** and a secured **Inside Vault Room (Camera 2)** using pre-trained YOLO human detection, YOLO-Pose full-body validation, ByteTrack / BoT-SORT tracking, fixed polygon ROI crossing detection, automatic raw-frame snapshots, and modular RFID integration.
+VaultGuard runs locally with a PySide6 desktop and FastAPI. Camera roles select the workflow. Cameras 1 and 2 are the default doorway pair in the examples below.
+
+## Configure a monitoring session
+
+1. Open **Camera Configuration**. Use a count preset or **Add** to configure up to 64 slots. **Remove last** reduces the active count and preserves the saved configuration, ROI and history for that slot. Disable individual cameras to keep the other IDs unchanged. Actual capacity depends on the streams, inference rate and hardware.
+2. Assign **Outside Vault** to the approach view and **Inside Vault Room** to the view that confirms crossings. Draw the doorway and room regions separately for each camera in **ROI Configuration**. Use one confirming view per physical passage to avoid counting the same movement from overlapping angles. Use **General Monitoring** for other views. General snapshots are optional and rate limited by the configured interval.
+3. In **Model Manager**, open **Camera model assignments**. Managed uses the active bundle with the original detector as fallback when no bundle is active. Original selects the built-in detector. Disabled suspends person detection on that camera. The model registry, tracking stages and global stage switches remain shared.
+4. Select **Start Session**. Repeating Start returns the same active run. Verified people receive display numbers starting at 1 within each run. The permanent gallery retains its own identifiers. An uncertain match stays unknown. Reconcile unresolved visits from earlier runs explicitly if needed.
+5. Review live frame counts on the individual cards and confirmed occupancy in the header. Click a visit's entry or exit time for a side-by-side comparison. **Snapshot Gallery** groups images by run and person. Stop recording before starting another run. Use **Reports & Analytics** to open a previous session.
+
+## Camera rules
+
+Open **Rule Engine** and choose **Tampering Rules** or **Suspicious Activity Rules**. A rule applies only when both the camera ID and required role match. An undrawn region never satisfies a region-specific condition. General cameras skip these rules.
+
+| Condition | Threshold | Confidence |
+|---|---|---|
+| Darkness or overexposure | Maximum dark or minimum bright intensity, 0–255 | Minimum fraction of affected pixels |
+| Blur | Baseline Laplacian variance from a sharp image | Required fractional decrease from baseline |
+| Crowding or restricted presence | Minimum people within the region | Minimum detection confidence per person |
+
+Both continuous duration and consecutive frame requirements must be met. Cooldown limits repeat alerts. Custom tampering definitions replace automatic tampering detection for the matching camera and role, including when all those definitions are disabled. Delete those definitions to restore the automatic detector. Existing global policies remain available separately. Use the security event table in Reports to acknowledge, resolve or mark a false positive.
+
+For a local regression check run `python -m pytest -q` in the application environment. The role tests use temporary databases, controlled detections and local synthetic streams. They do not establish recognition accuracy or stream capacity on a particular installation.
 
 ## Model Manager
 
@@ -51,7 +73,7 @@ and may receive a new number.
 
 | Module | Location | Responsibility |
 |---|---|---|
-| 1. Camera Manager | `vault_monitor/camera/manager.py` | Independent lifecycle & telemetry for Camera 1 and Camera 2 |
+| 1. Camera Manager | `vault_monitor/camera/manager.py` | Independent lifecycle and telemetry for each configured camera |
 | 2. RTSP Stream Handler | `vault_monitor/camera/rtsp_handler.py` | Non-blocking RTSP/video capture, latest-frame buffer, auto-reconnect, RTSP pre-save probe |
 | 3. Human Detection Engine | `vault_monitor/ai/detector.py` | Pre-trained YOLO human-only (`class 0`) + YOLO-Pose keypoint extraction, CPU/CUDA fallback |
 | 4. Person Tracking Engine | `vault_monitor/ai/tracker.py` | Isolated per-camera ByteTrack / BoT-SORT tracking IDs |

@@ -45,6 +45,21 @@ class CredentialCipher:
             return ""
 
 
+def _escape_authority_specials(raw: str) -> str:
+    """Escape '#' characters appearing inside URL userinfo before urlparse splits a fragment."""
+    if "://" not in raw:
+        return raw
+    scheme, rest = raw.split("://", 1)
+    slash_idx = rest.find("/")
+    authority = rest if slash_idx < 0 else rest[:slash_idx]
+    tail = "" if slash_idx < 0 else rest[slash_idx:]
+    if "@" in authority and "#" in authority.rsplit("@", 1)[0]:
+        userinfo, hostinfo = authority.rsplit("@", 1)
+        userinfo = userinfo.replace("#", "%23")
+        authority = f"{userinfo}@{hostinfo}"
+    return f"{scheme}://{authority}{tail}"
+
+
 def build_rtsp_url(
     rtsp_url: str,
     ip_address: str = "",
@@ -67,7 +82,7 @@ def build_rtsp_url(
     if raw.isdigit() or raw.startswith("sim://") or "://" not in raw:
         return raw
 
-    parsed = urlparse(raw)
+    parsed = urlparse(_escape_authority_specials(raw))
     if parsed.scheme.lower() not in ("rtsp", "rtsps", "http", "https"):
         return raw
 
@@ -97,7 +112,7 @@ def mask_rtsp_url(rtsp_url: str) -> str:
     raw = (rtsp_url or "").strip()
     if not raw or "://" not in raw:
         return raw
-    parsed = urlparse(raw)
+    parsed = urlparse(_escape_authority_specials(raw))
     if not parsed.username and not parsed.password:
         return raw
     host = parsed.hostname or ""
@@ -115,7 +130,7 @@ def strip_rtsp_credentials(rtsp_url: str) -> tuple[str, str, str]:
     raw = (rtsp_url or "").strip()
     if not raw or "://" not in raw:
         return raw, "", ""
-    parsed = urlparse(raw)
+    parsed = urlparse(_escape_authority_specials(raw))
     if parsed.scheme.lower() not in ("rtsp", "rtsps", "http", "https"):
         return raw, "", ""
     username = unquote(parsed.username) if parsed.username else ""

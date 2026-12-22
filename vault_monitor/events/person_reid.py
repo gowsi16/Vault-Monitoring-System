@@ -267,6 +267,116 @@ class PermanentPersonReIDService:
             return {"person_id": None, "person_label": dst.last_verification, "similarity": dst.last_similarity}
         return None
 
+    def get_live_track_identity(
+        self,
+        camera_id: int,
+        track_id: int,
+        tracked_person: TrackedPerson | None = None,
+    ) -> dict[str, Any]:
+        """Thread-safe snapshot of permanent identity and matching state for UI monitoring."""
+        with self._lock:
+            mapped = self._track_person_map.get((camera_id, track_id))
+            dst = self._detect_states.get((camera_id, track_id))
+            verified_entry = self.verified_samples.get(camera_id, {}).get(track_id) if self.cross_camera else None
+            snap_path = dst.last_snapshot_path if dst else None
+
+        if self.cross_camera is not None:
+            if verified_entry is not None:
+                v_pid, v_score, _ = verified_entry
+                if v_pid is not None:
+                    return {
+                        "person_id": int(v_pid),
+                        "person_label": f"Person {int(v_pid)}",
+                        "matching_status": "Matched",
+                        "similarity": float(v_score) if v_score is not None else None,
+                        "snapshot_path": snap_path,
+                    }
+                collected, required = self.cross_camera.get_track_matching_progress(camera_id, track_id)
+                if v_score is not None and float(v_score) >= 0.45:
+                    return {
+                        "person_id": None,
+                        "person_label": "Unknown",
+                        "matching_status": "Low Confidence",
+                        "similarity": float(v_score),
+                        "snapshot_path": snap_path,
+                    }
+                if collected < required:
+                    return {
+                        "person_id": None,
+                        "person_label": "Unknown",
+                        "matching_status": "Matching...",
+                        "similarity": None,
+                        "snapshot_path": snap_path,
+                    }
+                return {
+                    "person_id": None,
+                    "person_label": "Unknown",
+                    "matching_status": "Unknown",
+                    "similarity": None,
+                    "snapshot_path": snap_path,
+                }
+            if mapped:
+                pid, label, sim, _ = mapped
+                return {
+                    "person_id": int(pid),
+                    "person_label": label,
+                    "matching_status": "Matched",
+                    "similarity": float(sim) if sim and sim > 0.0 else None,
+                    "snapshot_path": snap_path,
+                }
+            collected, required = self.cross_camera.get_track_matching_progress(camera_id, track_id)
+            return {
+                "person_id": None,
+                "person_label": "Unknown",
+                "matching_status": "Matching..." if collected < required or tracked_person is not None else "Unknown",
+                "similarity": None,
+                "snapshot_path": snap_path,
+            }
+
+        if mapped:
+            pid, label, sim, _ = mapped
+            is_new_reg = dst is not None and dst.last_verification == "NEW_PERSON_REGISTERED"
+            eff_sim = None if is_new_reg else (float(sim) if sim and sim > 0.0 else None)
+            return {
+                "person_id": int(pid),
+                "person_label": label,
+                "matching_status": "Matched",
+                "similarity": eff_sim,
+                "snapshot_path": snap_path,
+            }
+        if dst is not None:
+            if dst.last_verification == "UNCERTAIN":
+                if dst.last_similarity >= 0.45:
+                    return {
+                        "person_id": None,
+                        "person_label": "Unknown",
+                        "matching_status": "Low Confidence",
+                        "similarity": float(dst.last_similarity),
+                        "snapshot_path": snap_path,
+                    }
+                return {
+                    "person_id": None,
+                    "person_label": "Unknown",
+                    "matching_status": "Unknown",
+                    "similarity": None,
+                    "snapshot_path": snap_path,
+                }
+            if not dst.initial_snapped:
+                return {
+                    "person_id": None,
+                    "person_label": "Unknown",
+                    "matching_status": "Matching...",
+                    "similarity": None,
+                    "snapshot_path": snap_path,
+                }
+        return {
+            "person_id": None,
+            "person_label": "Unknown",
+            "matching_status": "Matching..." if tracked_person is not None else "Unknown",
+            "similarity": None,
+            "snapshot_path": snap_path,
+        }
+
     def observe_frame(
         self,
         camera_id: int,
@@ -276,9 +386,26 @@ class PermanentPersonReIDService:
         camera_name: str = "",
         allow_detection_capture: bool = False,
         run_id: int | None = None,
+        extract_reid: bool = True,
+        match_identity: bool = True,
     ) -> None:
         """Record recent candidates, run retry QC upgrades, and auto-snap/recheck detected persons."""
+        if not extract_reid:
+            for person in tracked_persons:
+                person.identity_label = "Unknown"
+                person.identity_score = None
+                person.activity_message = f"Track {person.track_id} | Re-ID disabled"
+            return
+
+        if not match_identity:
+            for person in tracked_persons:
+                person.identity_label = "Unknown"
+                person.identity_score = None
+                person.activity_message = f"Track {person.track_id} | Matching disabled"
+            return
+
         if self.cross_camera is not None:
+            self.cross_camera.outside_ids = getattr(self, "outside_ids", {1})
             answers = self.cross_camera.process(self, camera_id, tracked_persons, frame_bgr, now_dt, run_id)
             with self._lock:
                 self.verified_samples[camera_id] = answers
@@ -398,15 +525,23 @@ class PermanentPersonReIDService:
                 pid = mapped[0] if mapped else None
                 label = mapped[1] if mapped else "UNCERTAIN"
                 act_status = p.activity_status or (
-                    ActivityStatus.PERSON_DETECTED.value if camera_id == 1 else ActivityStatus.OUTSIDE_VAULT.value
+                    ActivityStatus.PERSON_DETECTED.value if camera_id in getattr(self, "outside_ids", {1}) else ActivityStatus.OUTSIDE_VAULT.value
                 )
                 loc_status = p.location_status or LocationStatus.OUTSIDE.value
                 msg = format_activity_message(label, act_status, camera_id)
                 p.activity_status = act_status
                 p.location_status = loc_status
                 p.activity_message = msg
-
                 dst = self._detect_states.get((camera_id, tid))
+                if self.cross_camera is None:
+                    if pid is not None:
+                        p.identity_label = label
+                        if mapped and mapped[2] and not (dst is not None and dst.last_verification == "NEW_PERSON_REGISTERED"):
+                            p.identity_score = float(mapped[2])
+                    elif not p.identity_label:
+                        p.identity_label = "Unknown"
+                        p.identity_score = None
+
                 if pid is not None or act_status == ActivityStatus.PENDING_VERIFICATION.value:
                     prev_act = dst.last_activity_status if dst is not None else ""
                     prev_pid = dst.last_activity_pid if dst is not None else None
@@ -420,6 +555,7 @@ class PermanentPersonReIDService:
 
         for pid, label, tid, loc_status, act_status, msg in activity_records:
             self.person_db.record_activity(
+                run_id=run_id,
                 person_id=pid,
                 person_label=label,
                 camera_id=camera_id,
@@ -523,10 +659,11 @@ class PermanentPersonReIDService:
         entering = event.event_type == EventType.VAULT_ENTRY
         status = ActivityStatus.ENTERED_VAULT if entering else ActivityStatus.EXITED_VAULT
         self.person_db.record_activity(
-            person_id=pid, person_label=label, camera_id=2, camera_name=event.camera_name,
+            run_id=event.run_id,
+            person_id=pid, person_label=label, camera_id=event.camera_id, camera_name=event.camera_name,
             track_id=event.track_id, timestamp=event.timestamp,
             location_status=LocationStatus.INSIDE.value if entering else LocationStatus.OUTSIDE.value,
-            activity_status=status.value, description=format_activity_message(label, status.value, 2),
+            activity_status=status.value, description=format_activity_message(label, status.value, event.camera_id),
             update_location=True,
         )
 
@@ -859,6 +996,7 @@ class PermanentPersonReIDService:
                     self._session_person_map[session_id] = (pid, label)
 
         self.person_db.record_activity(
+            run_id=run_id or event.run_id,
             person_id=pid,
             person_label=eff_label,
             camera_id=event.camera_id,
@@ -897,6 +1035,7 @@ class PermanentPersonReIDService:
 
         if effective_snap or assets["isolated_image_path"]:
             self.person_db.record_observation(
+                run_id=run_id or event.run_id,
                 person_id=pid,
                 camera_id=event.camera_id,
                 camera_name=event.camera_name,
@@ -1022,6 +1161,7 @@ class PermanentPersonReIDService:
         track_id: int,
         timestamp: datetime,
         reason: str = "",
+        run_id: int | None = None,
     ) -> None:
         """Record an unconfirmed / partial movement transition as PENDING_VERIFICATION."""
         with self._lock:
@@ -1035,6 +1175,7 @@ class PermanentPersonReIDService:
         if reason:
             msg = f"{msg} ({reason})"
         self.person_db.record_activity(
+            run_id=run_id,
             person_id=pid,
             person_label=label,
             camera_id=camera_id,
@@ -1327,7 +1468,7 @@ class PermanentPersonReIDService:
             prefix=f"det_c{camera_id}_t{person.track_id}_{ts_slug}",
         )
         det_snap_path = assets["best_snapshot_path"]
-        default_status = "INSIDE" if (session is not None or (camera_id == 2 and person.crossing_state == CrossingState.INSIDE)) else "OUTSIDE"
+        default_status = "INSIDE" if (session is not None or (camera_id not in getattr(self, "outside_ids", {1}) and person.crossing_state == CrossingState.INSIDE)) else "OUTSIDE"
         updated_status = default_status
 
         if verif_status == "NEW_PERSON_REGISTERED":
@@ -1396,6 +1537,7 @@ class PermanentPersonReIDService:
                 dst.report_logged = True
 
         self.person_db.record_observation(
+            run_id=run_id,
             person_id=pid,
             camera_id=camera_id,
             camera_name=camera_name,

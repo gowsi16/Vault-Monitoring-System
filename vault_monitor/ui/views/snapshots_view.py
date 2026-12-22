@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 
 from vault_monitor.database.person_db import compare_observation_dicts
 from vault_monitor.pipeline.coordinator import VaultSystemCoordinator
+from vault_monitor.ui.branding import build_page_header
 from vault_monitor.ui.views.dashboard_view import SnapshotPreviewDialog, event_person, reports_for_events
 from vault_monitor.ui.widgets.stat_card import status_pill_style
 
@@ -51,7 +52,7 @@ class _ClickableImageTile(QFrame):
         super().__init__(parent)
         self._thumb_size = thumb_size
         self.setMinimumSize(thumb_size[0] + 16, thumb_size[1] + 55)
-        self.setStyleSheet("background: #0d1117; border: 1px solid #30363d; border-radius: 6px;")
+        self.setStyleSheet("background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 6px;")
         self._path: str = ""
         self._meta: str = ""
 
@@ -61,16 +62,16 @@ class _ClickableImageTile(QFrame):
 
         self.cap_lbl = QLabel(caption)
         self.cap_lbl.setAlignment(Qt.AlignCenter)
-        self.cap_lbl.setStyleSheet("color: #58a6ff; font-size: 11px; font-weight: 700; border: none;")
+        self.cap_lbl.setStyleSheet("color: #2563EB; font-size: 11px; font-weight: 700; border: none;")
 
         self.img_lbl = QLabel("No image")
         self.img_lbl.setAlignment(Qt.AlignCenter)
-        self.img_lbl.setStyleSheet("color: #6e7681; border: none;")
+        self.img_lbl.setStyleSheet("color: #94A3B8; border: none;")
 
         self.sub_lbl = QLabel(subtitle)
         self.sub_lbl.setAlignment(Qt.AlignCenter)
         self.sub_lbl.setWordWrap(True)
-        self.sub_lbl.setStyleSheet("color: #8b949e; font-size: 10px; border: none;")
+        self.sub_lbl.setStyleSheet("color: #64748B; font-size: 10px; border: none;")
 
         lay.addWidget(self.cap_lbl)
         lay.addWidget(self.img_lbl, 1)
@@ -120,7 +121,7 @@ class _PersonSummaryCard(QFrame):
 
         hdr = QHBoxLayout()
         lbl = QLabel(person["person_label"])
-        lbl.setStyleSheet("font-size: 15px; font-weight: 800; color: #e6edf3; border: none;")
+        lbl.setStyleSheet("font-size: 15px; font-weight: 800; color: #17243A; border: none;")
         status = str(person.get("location_status") or person.get("vault_status") or "UNKNOWN")
         pill = QLabel(status)
         pill_key = "CONNECTED" if status == "INSIDE" else ("RECONNECTING" if status == "UNKNOWN" else "DISCONNECTED")
@@ -158,10 +159,10 @@ class _PersonSummaryCard(QFrame):
             f"Observations: {obs_cnt}  |  Entries: {en_cnt}  |  Exits: {ex_cnt}"
         )
         meta.setWordWrap(True)
-        meta.setStyleSheet("color: #8b949e; font-size: 11px; border: none;")
+        meta.setStyleSheet("color: #475569; font-size: 11px; border: none;")
         lay.addWidget(meta)
 
-        btn = QPushButton("Open Profile & Compare Images")
+        btn = QPushButton("Open Profile && Compare Images")
         btn.setObjectName("PrimaryButton")
         btn.clicked.connect(lambda: self._on_open(self.person_id))
         lay.addWidget(btn)
@@ -188,6 +189,7 @@ class SnapshotsView(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(10)
+        root.addWidget(build_page_header("Person Gallery & Snapshots", "Identity Profiles, Cross-Camera Comparison & Captured Snapshots"))
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_gallery_tab(), "All Snapshots")
@@ -228,8 +230,8 @@ class SnapshotsView(QWidget):
         bar_lay.addWidget(QLabel("Camera:"))
         self.cam_combo = QComboBox()
         self.cam_combo.addItem("All Cameras", None)
-        self.cam_combo.addItem("Camera 1 — Outside Room", 1)
-        self.cam_combo.addItem("Camera 2 — Inside Vault", 2)
+        for camera in self.coordinator.db.get_cameras():
+            self.cam_combo.addItem(f"{camera.id} | {camera.name}", camera.id)
         self.cam_combo.currentIndexChanged.connect(self.refresh_gallery)
         bar_lay.addWidget(self.cam_combo)
 
@@ -271,7 +273,7 @@ class SnapshotsView(QWidget):
         lay.addWidget(bar)
 
         self.count_lbl = QLabel("Showing 0 snapshots (Double-click any card to inspect full resolution)")
-        self.count_lbl.setStyleSheet("color: #8b949e; font-size: 12px;")
+        self.count_lbl.setStyleSheet("color: #64748B; font-size: 12px;")
         lay.addWidget(self.count_lbl)
 
         self.gallery_list = QListWidget()
@@ -330,7 +332,7 @@ class SnapshotsView(QWidget):
         lay.addWidget(hdr)
 
         self.persons_empty_lbl = QLabel("No persons registered yet. Start a session to capture and register detected people.")
-        self.persons_empty_lbl.setStyleSheet("color: #8b949e; padding: 12px;")
+        self.persons_empty_lbl.setStyleSheet("color: #64748B; padding: 12px;")
         lay.addWidget(self.persons_empty_lbl)
 
         scroll = QScrollArea()
@@ -365,10 +367,10 @@ class SnapshotsView(QWidget):
         t_lay.addWidget(btn_back)
 
         self.detail_title_lbl = QLabel("Person Profile")
-        self.detail_title_lbl.setStyleSheet("font-size: 16px; font-weight: 800; color: #58a6ff;")
+        self.detail_title_lbl.setStyleSheet("font-size: 16px; font-weight: 800; color: #17243A;")
         self.detail_info_lbl = QLabel("")
         self.detail_info_lbl.setWordWrap(True)
-        self.detail_info_lbl.setStyleSheet("color: #c9d1d9; font-size: 12px;")
+        self.detail_info_lbl.setStyleSheet("color: #475569; font-size: 12px;")
         t_lay.addWidget(self.detail_title_lbl)
         t_lay.addWidget(self.detail_info_lbl, 1)
         lay.addWidget(top_card)
@@ -394,7 +396,7 @@ class SnapshotsView(QWidget):
         i_lay.addLayout(row_tiles)
 
         prev_hdr = QLabel("Previous Captured Snapshots (Double-click to view)")
-        prev_hdr.setStyleSheet("color: #8b949e; font-size: 11px;")
+        prev_hdr.setStyleSheet("color: #64748B; font-size: 11px;")
         i_lay.addWidget(prev_hdr)
         self.prev_snaps_list = QListWidget()
         self.prev_snaps_list.setFlow(QListWidget.Flow.LeftToRight)
@@ -448,7 +450,7 @@ class SnapshotsView(QWidget):
         cmp_body.addWidget(self.cmp_left_tile, 1)
 
         res_panel = QFrame()
-        res_panel.setStyleSheet("background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 8px;")
+        res_panel.setStyleSheet("background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 6px; padding: 8px;")
         rp_lay = QVBoxLayout(res_panel)
         rp_lay.setSpacing(6)
         self.cmp_verdict_lbl = QLabel("PENDING VERIFICATION")
@@ -456,7 +458,7 @@ class SnapshotsView(QWidget):
         self.cmp_verdict_lbl.setStyleSheet(status_pill_style("RECONNECTING"))
         self.cmp_scores_lbl = QLabel("Select two snapshots to compare OSNet similarity & visual features.")
         self.cmp_scores_lbl.setWordWrap(True)
-        self.cmp_scores_lbl.setStyleSheet("color: #c9d1d9; font-size: 12px; border: none;")
+        self.cmp_scores_lbl.setStyleSheet("color: #1E293B; font-size: 12px; border: none;")
         rp_lay.addWidget(self.cmp_verdict_lbl)
         rp_lay.addWidget(self.cmp_scores_lbl, 1)
 
@@ -479,7 +481,7 @@ class SnapshotsView(QWidget):
         self.person_features_lbl = QLabel("Upper Body: —\nLower Body: —\nOther Characteristics: —")
         self.person_features_lbl.setWordWrap(True)
         self.person_features_lbl.setStyleSheet(
-            "color: #c9d1d9; font-size: 12px; background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 8px;"
+            "color: #1E293B; font-size: 12px; background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 6px; padding: 8px;"
         )
         in_lay.addWidget(self.person_features_lbl)
 
@@ -509,7 +511,7 @@ class SnapshotsView(QWidget):
         self.activity_timeline_table.setMinimumHeight(170)
 
         sub_tabs.addTab(self.obs_history_table, "Camera Observations")
-        sub_tabs.addTab(self.person_history_table, "Entry / Exit & Verification History")
+        sub_tabs.addTab(self.person_history_table, "Entry / Exit && Verification History")
         sub_tabs.addTab(self.activity_timeline_table, "Activity Timeline")
         in_lay.addWidget(sub_tabs)
         lay.addWidget(info_card)
@@ -603,7 +605,7 @@ class SnapshotsView(QWidget):
                 person = event_person(reports.get(s.event_id), sessions.get(s.session_id))
                 sess_txt = f"Session #{s.session_id}" if s.session_id else "Session —"
                 caption = (
-                    f"{person} | {s.event_type.value}\n"
+                    f"Run {s.run_id or '--'} | {person} | {s.event_type.value}\n"
                     f"{s.camera_name}\n"
                     f"{s.timestamp.strftime('%Y-%m-%d %H:%M:%S')} | Track {s.track_id} | {sess_txt}"
                 )
@@ -631,8 +633,10 @@ class SnapshotsView(QWidget):
                         continue
                     if date_to and d_str > date_to:
                         continue
+                    person = self.coordinator.session_labels.label(
+                        rep.get("run_id"), rep.get("permanent_person_id"), rep["person_label"])
                     caption = (
-                        f"PERSON DETECTED ({rep['person_label']})\n"
+                        f"Run {rep.get('run_id') or '--'} | {person} | PERSON DETECTED\n"
                         f"{rep['camera_name']}\n"
                         f"{ts.strftime('%Y-%m-%d %H:%M:%S') if hasattr(ts, 'strftime') else ts} | "
                         f"Track {rep['track_id']} | Sim {float(rep['appearance_similarity']):.2f}"
@@ -640,7 +644,13 @@ class SnapshotsView(QWidget):
                     cards.append((ts, spath, caption))
                     seen_paths.add(spath)
 
+        # Keep the latest visit first, with each identified person's photos together.
         cards.sort(key=lambda c: c[0], reverse=True)
+        groups = {}
+        for card in cards:
+            group = card[2].splitlines()[0].rsplit(" | ", 1)[0]
+            groups.setdefault(group if "Unknown" not in group else card[1], []).append(card)
+        cards = [card for group in groups.values() for card in group]
 
         previous = {}
         for index in range(self.gallery_list.count()):

@@ -30,6 +30,8 @@ class CameraModel(Base):
     id = Column(Integer, primary_key=True)
     name = Column(String(120), nullable=False)
     role = Column(String(40), nullable=False)
+    location = Column(String(120), default="", nullable=False)
+    camera_type = Column(String(64), default="RTSP IP Camera", nullable=False)
     ip_address = Column(String(128), default="", nullable=False)
     rtsp_url = Column(String(512), default="", nullable=False)  # credentials stripped
     username_enc = Column(Text, default="", nullable=False)
@@ -38,6 +40,7 @@ class CameraModel(Base):
     resolution_height = Column(Integer, default=720, nullable=False)
     fps = Column(Integer, default=15, nullable=False)
     connection_timeout_sec = Column(Float, default=5.0, nullable=False)
+    reconnect_interval_sec = Column(Float, default=3.0, nullable=False)
     enabled = Column(Boolean, default=True, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
@@ -50,6 +53,7 @@ class ROIConfigurationModel(Base):
     polygon_points_json = Column(Text, default="[]", nullable=False)  # Doorway polygon
     inside_region_json = Column(Text, default="[]", nullable=False)
     outside_region_json = Column(Text, default="[]", nullable=False)
+    zones_json = Column(Text, default="[]", nullable=False)
     entry_line_json = Column(Text, default="", nullable=False)
     exit_line_json = Column(Text, default="", nullable=False)
     outer_line_json = Column(Text, default="", nullable=False)
@@ -66,6 +70,7 @@ class MonitoringRunModel(Base):
     __tablename__ = "monitoring_runs"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    session_code = Column(String(40), default="", nullable=False, index=True)
     name = Column(String(120), nullable=False)
     started_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
     stopped_at = Column(DateTime, nullable=True)
@@ -76,6 +81,15 @@ class MonitoringRunModel(Base):
     outside_exits_count = Column(Integer, default=0, nullable=False)
     vault_entries_count = Column(Integer, default=0, nullable=False)
     vault_exits_count = Column(Integer, default=0, nullable=False)
+    occupancy_verification_status = Column(String(60), default="Verified", nullable=False)
+    initial_occupancy_count = Column(Integer, default=0, nullable=False)
+    final_occupancy_count = Column(Integer, default=0, nullable=False)
+    total_people_observed = Column(Integer, default=0, nullable=False)
+    tampering_events_count = Column(Integer, default=0, nullable=False)
+    suspicious_events_count = Column(Integer, default=0, nullable=False)
+    camera_init_summary_json = Column(Text, default="[]", nullable=False)
+    pipeline_init_summary_json = Column(Text, default="{}", nullable=False)
+    recovery_status = Column(String(40), default="", nullable=False)
     notes = Column(Text, default="", nullable=False)
 
 
@@ -126,6 +140,8 @@ class MonitoringSessionModel(Base):
     rfid_tag_id = Column(String(128), nullable=True, index=True)
     employee_name = Column(String(128), nullable=True)
     rfid_verification_status = Column(String(40), default="NOT_APPLICABLE", nullable=False)
+    original_entry_time = Column(DateTime, nullable=True)
+    carried_over_from_visit_id = Column(Integer, nullable=True)
 
 
 class SnapshotModel(Base):
@@ -161,6 +177,61 @@ class AlertModel(Base):
     track_id = Column(Integer, nullable=True)
     rfid_tag_id = Column(String(128), nullable=True)
     acknowledged = Column(Boolean, default=False, nullable=False)
+    security_event_id = Column(Integer, nullable=True)
+
+
+class CameraConnectionLogModel(Base):
+    __tablename__ = "camera_connection_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    camera_id = Column(Integer, ForeignKey("cameras.id"), nullable=False, index=True)
+    camera_name = Column(String(120), nullable=False)
+    run_id = Column(Integer, nullable=True, index=True)
+    event_type = Column(String(40), nullable=False, index=True)  # CONNECTED, DISCONNECTED, RECONNECTING, ERROR, INITIALIZED
+    previous_status = Column(String(40), default="", nullable=False)
+    new_status = Column(String(40), nullable=False)
+    timestamp = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    duration_seconds = Column(Float, default=0.0, nullable=False)
+    detail = Column(Text, default="", nullable=False)
+
+
+class CameraTamperingEventModel(Base):
+    __tablename__ = "camera_tampering_events"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    run_id = Column(Integer, nullable=True, index=True)
+    camera_id = Column(Integer, ForeignKey("cameras.id"), nullable=False, index=True)
+    camera_name = Column(String(120), nullable=False)
+    tampering_type = Column(String(80), nullable=False, index=True)
+    detection_time = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    confirmation_time = Column(DateTime, nullable=True)
+    recovery_time = Column(DateTime, nullable=True)
+    duration_seconds = Column(Float, default=0.0, nullable=False)
+    severity = Column(String(30), default="WARNING", nullable=False, index=True)
+    event_status = Column(String(40), default="Suspected", nullable=False, index=True)  # Suspected | Confirmed | Recovering | Recovered
+    evidence_snapshot_path = Column(Text, nullable=True)
+    detail = Column(Text, default="", nullable=False)
+
+
+class SecurityEventModel(Base):
+    __tablename__ = "security_events"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    run_id = Column(Integer, nullable=True, index=True)
+    camera_role = Column(String(40), nullable=True)
+    rule_id = Column(String(40), nullable=False, index=True)
+    rule_name = Column(String(120), nullable=False)
+    activity_type = Column(String(80), nullable=False, index=True)
+    person_id = Column(Integer, nullable=True, index=True)
+    person_label = Column(String(60), default="Unknown", nullable=False)
+    camera_id = Column(Integer, nullable=True, index=True)
+    camera_name = Column(String(120), default="", nullable=False)
+    track_id = Column(Integer, nullable=True)
+    detection_time = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    severity = Column(String(30), default="WARNING", nullable=False, index=True)
+    description = Column(Text, default="", nullable=False)
+    evidence_path = Column(Text, nullable=True)
+    event_status = Column(String(40), default="Open", nullable=False, index=True)
 
 
 class ApplicationSettingModel(Base):
@@ -201,6 +272,11 @@ def _run_lightweight_migrations(engine) -> None:
     with engine.begin() as conn:
         # Ensure alerts has session_id column and core tables have run_id column
         cols = [r[1] for r in conn.execute(text("PRAGMA table_info(alerts)")).fetchall()]
+        if "security_event_id" not in cols:
+            conn.execute(text("ALTER TABLE alerts ADD COLUMN security_event_id INTEGER"))
+        security_cols = [r[1] for r in conn.execute(text("PRAGMA table_info(security_events)"))]
+        if "camera_role" not in security_cols:
+            conn.execute(text("ALTER TABLE security_events ADD COLUMN camera_role TEXT"))
         if "session_id" not in cols:
             conn.execute(text("ALTER TABLE alerts ADD COLUMN session_id INTEGER"))
         for tbl in ("person_events", "monitoring_sessions", "snapshots", "alerts"):
@@ -211,15 +287,48 @@ def _run_lightweight_migrations(engine) -> None:
                 conn.execute(text("ALTER TABLE monitoring_sessions ADD COLUMN permanent_person_id INTEGER"))
             if tbl == "monitoring_sessions" and "entry_osnet" not in tcols:
                 conn.execute(text("ALTER TABLE monitoring_sessions ADD COLUMN entry_osnet TEXT"))
+        cam_cols = [r[1] for r in conn.execute(text("PRAGMA table_info(cameras)")).fetchall()]
+        for col_name, col_def in (
+            ("location", "TEXT DEFAULT '' NOT NULL"),
+            ("camera_type", "TEXT DEFAULT 'RTSP IP Camera' NOT NULL"),
+            ("reconnect_interval_sec", "REAL DEFAULT 3.0 NOT NULL"),
+        ):
+            if col_name not in cam_cols:
+                conn.execute(text(f"ALTER TABLE cameras ADD COLUMN {col_name} {col_def}"))
         roi_cols = [r[1] for r in conn.execute(text("PRAGMA table_info(roi_configurations)")).fetchall()]
         for col_name, col_def in (
             ("inside_region_json", "TEXT DEFAULT '[]' NOT NULL"),
             ("outside_region_json", "TEXT DEFAULT '[]' NOT NULL"),
+            ("zones_json", "TEXT DEFAULT '[]' NOT NULL"),
             ("outer_line_json", "TEXT DEFAULT '' NOT NULL"),
             ("inner_line_json", "TEXT DEFAULT '' NOT NULL"),
         ):
             if col_name not in roi_cols:
                 conn.execute(text(f"ALTER TABLE roi_configurations ADD COLUMN {col_name} {col_def}"))
+
+        run_cols = [r[1] for r in conn.execute(text("PRAGMA table_info(monitoring_runs)")).fetchall()]
+        for col_name, col_def in (
+            ("session_code", "TEXT DEFAULT '' NOT NULL"),
+            ("occupancy_verification_status", "TEXT DEFAULT 'Verified' NOT NULL"),
+            ("initial_occupancy_count", "INTEGER DEFAULT 0 NOT NULL"),
+            ("final_occupancy_count", "INTEGER DEFAULT 0 NOT NULL"),
+            ("total_people_observed", "INTEGER DEFAULT 0 NOT NULL"),
+            ("tampering_events_count", "INTEGER DEFAULT 0 NOT NULL"),
+            ("suspicious_events_count", "INTEGER DEFAULT 0 NOT NULL"),
+            ("camera_init_summary_json", "TEXT DEFAULT '[]' NOT NULL"),
+            ("pipeline_init_summary_json", "TEXT DEFAULT '{}' NOT NULL"),
+            ("recovery_status", "TEXT DEFAULT '' NOT NULL"),
+        ):
+            if col_name not in run_cols:
+                conn.execute(text(f"ALTER TABLE monitoring_runs ADD COLUMN {col_name} {col_def}"))
+
+        sess_cols = [r[1] for r in conn.execute(text("PRAGMA table_info(monitoring_sessions)")).fetchall()]
+        for col_name, col_def in (
+            ("original_entry_time", "DATETIME"),
+            ("carried_over_from_visit_id", "INTEGER"),
+        ):
+            if col_name not in sess_cols:
+                conn.execute(text(f"ALTER TABLE monitoring_sessions ADD COLUMN {col_name} {col_def}"))
 
         # Migrate legacy polygon_rois -> roi_configurations if roi_configurations is empty
         tables = {r[0] for r in conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'")).fetchall()}
