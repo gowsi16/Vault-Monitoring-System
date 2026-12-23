@@ -1,8 +1,8 @@
-# Applied to both cameras. Thresholds inherited from the existing gallery.
+# Applied to both cameras. Empirically calibrated for OSNet cross-camera Re-ID.
 detector: yolo11n-seg.onnx
 reid: osnet_x0_5.onnx
 provider: CPU
-threads: 2
+threads: 4
 resolution: 416
 confidence: 0.45
 person_class: 0
@@ -13,10 +13,10 @@ width: 128
 normalization: imagenet
 extract: true
 reid_every: 2
-similarity: 0.84
-margin: 0.07
-novel: 0.58
+similarity: 0.66
+margin: 0.045
+novel: 0.59
 observations: 3
-confirm_seconds: 8.0
-references: 5
+confirm_seconds: 20.0
+references: 4
 unknown: Unknown

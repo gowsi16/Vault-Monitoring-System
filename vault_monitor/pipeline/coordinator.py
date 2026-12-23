@@ -144,6 +144,9 @@ class VaultSystemCoordinator:
         )
 
         self._session_lock = threading.RLock()
+        # All cameras share one detector/model. A non-blocking gate prevents
+        # workers from piling up behind inference and keeps frame age bounded.
+        self.inference_gate = threading.Semaphore(1)
         self.outside_ids = set()
         self.vault_ids = set()
         self.person_reid.outside_ids = self.outside_ids
@@ -152,6 +155,7 @@ class VaultSystemCoordinator:
         self.occupancy_engine.outside_ids = self.outside_ids
         self.occupancy_engine.vault_ids = self.vault_ids
         self.session_labels = SessionLabels(self.db)
+        self.person_reid.session_labels = self.session_labels
         self._active_run: MonitoringRunOut | None = None
         self._disconnect_since: dict[int, float] = {}
         self._was_disconnected_alerted: set[int] = set()
@@ -183,7 +187,10 @@ class VaultSystemCoordinator:
 
     def _make_worker(self, cam_id: int, role: CameraRole, recording_enabled: bool, run_id: int | None) -> CameraProcessingWorker:
         bundle = getattr(getattr(self, "model_manager", None), "active", None)
-        eff_fps = bundle.cfg.fps if bundle else self.config.ai.inference_fps
+        configured_fps = bundle.cfg.fps if bundle else self.config.ai.inference_fps
+        active_count = max(1, self.camera_manager.configured_camera_count)
+        # Keep the aggregate inference demand bounded as cameras are added.
+        eff_fps = min(float(configured_fps), max(2.0, 30.0 / active_count))
         outside = role == CameraRole.OUTSIDE_ROOM
         inside = role == CameraRole.VAULT_ROOM
         validator = line = None
@@ -220,6 +227,7 @@ class VaultSystemCoordinator:
             recording_enabled=recording_enabled,
             stage_checker=self.pipeline_controller.is_enabled,
             tamper_detector=self.tamper_detector,
+            inference_gate=self.inference_gate,
         )
         w.snapshot_interval = self.db.get_setting(f"snapshot_interval_{cam_id}", 0)
         w.session_labels = self.session_labels
@@ -376,6 +384,7 @@ class VaultSystemCoordinator:
             self._housekeeping_thread.join(timeout=2.0)
         for worker in self.workers.values():
             worker.stop()
+        self.person_reid.stop_async_worker()
         self.camera_manager.stop_all()
         logger.info("VaultSystemCoordinator stopped")
 
@@ -497,7 +506,7 @@ class VaultSystemCoordinator:
                 for engine in (worker.outside_validator, worker.outside_line_engine, worker.inside_line_engine):
                     if engine:
                         engine.reset()
-            self.person_reid.reset_runtime_caches()
+            self.person_reid.reset_runtime_caches(run_id=run.id)
             bundle = getattr(getattr(self, "model_manager", None), "active", None)
             if bundle:
                 for camera in list(self.workers.keys()):
@@ -544,6 +553,7 @@ class VaultSystemCoordinator:
                 detail="Session completed",
             )
         self._active_run = None
+        self.person_reid.stop_async_worker()
         self.session_labels.begin(None)
         self.alert_manager.set_active_run(None)
         self.event_manager.set_active_run(None)

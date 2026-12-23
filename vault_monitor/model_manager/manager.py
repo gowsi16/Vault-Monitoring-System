@@ -61,11 +61,34 @@ class Registry:
             db.execute("""CREATE TABLE IF NOT EXISTS versions(
               id INTEGER PRIMARY KEY, config TEXT UNIQUE, hashes TEXT, status TEXT, detail TEXT DEFAULT '',
               loaded TEXT, active INTEGER DEFAULT 0, previous INTEGER)""")
-        if not self.rows():
+        rows = self.rows()
+        if not rows:
             cfg = {}
             for name in ("model_manager","bytetrack"):
                 cfg.update(yaml.safe_load((self.root/"configs"/(name+".yaml")).read_text()))
             self.save(cfg)
+        else:
+            # Upgrade untouched legacy v1 defaults (similarity=0.84, confirm=8.0, threads=2)
+            # to empirically calibrated Re-ID settings while preserving user-created versions.
+            legacy = next((r for r in rows if r["id"] == 1 and r["active"]), None)
+            if legacy is not None:
+                try:
+                    c_old = json.loads(legacy["config"])
+                    if (
+                        c_old.get("reid") == "osnet_x0_5.onnx"
+                        and abs(float(c_old.get("similarity", 0.0)) - 0.84) < 1e-6
+                        and abs(float(c_old.get("novel", 0.0)) - 0.58) < 1e-6
+                        and abs(float(c_old.get("confirm_seconds", 0.0)) - 8.0) < 1e-6
+                    ):
+                        cfg = {}
+                        for name in ("model_manager", "bytetrack"):
+                            cfg.update(yaml.safe_load((self.root / "configs" / (name + ".yaml")).read_text()))
+                        new_v = self.save(cfg)
+                        with self.connect() as db:
+                            db.execute("UPDATE versions SET active=0,status='Disabled' WHERE id!=?", (new_v,))
+                            db.execute("UPDATE versions SET active=1,status='Validation Required',previous=1 WHERE id=?", (new_v,))
+                except Exception:
+                    self.log.exception("Skipped legacy config calibration migration")
 
     @contextmanager
     def connect(self):
@@ -321,7 +344,8 @@ class ModelManager:
                         if engine:
                             engine.segmentation_engine = segment
                     worker.bundle = candidate
-                    worker.set_inference_fps(candidate.cfg.fps if candidate else s.config.ai.inference_fps)
+                    source_fps = candidate.cfg.fps if candidate else s.config.ai.inference_fps
+                    worker.set_inference_fps(min(float(source_fps), max(2.0, 30.0 / max(1, len(s.workers)))))
                 if old:
                     previous_gallery.db.close()
                 reg.log.info("%s v%s %s",action,version,detail)

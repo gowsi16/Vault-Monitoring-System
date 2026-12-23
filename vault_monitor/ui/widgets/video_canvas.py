@@ -995,8 +995,26 @@ class VideoCanvas(QWidget):
                 if person_num is not None and p.identity_score is not None:
                     label += f" | Sim {p.identity_score:.2f}"
             else:
+                status_text = str(getattr(p, "activity_message", "") or "")
+                reid_tokens = (
+                    "Detecting Person",
+                    "Capturing Appearance",
+                    "Extracting Features",
+                    "Identifying Person",
+                    "Identified",
+                    "Unknown Person",
+                    "Identification Failed",
+                    "Capturing Snapshot",
+                    "Learning Person Profile",
+                    "Matching Person",
+                    "Retry Capture",
+                    "New Person",
+                )
                 if person_num is not None:
-                    label = f"Person {person_num}"
+                    compact_status = status_text.rsplit(" | ", 1)[-1] if " | " in status_text else status_text
+                    label = compact_status if ("Identified" in compact_status) else f"Person {person_num}"
+                elif any(token in status_text for token in reid_tokens):
+                    label = status_text.rsplit(" | ", 1)[-1] if " | " in status_text else status_text
                 elif p.track_id and int(p.track_id) > 0:
                     label = f"Unknown (Track {int(p.track_id)})"
                 else:

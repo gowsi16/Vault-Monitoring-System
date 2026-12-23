@@ -6,7 +6,7 @@ import logging
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Callable
 
@@ -202,6 +202,146 @@ class PermanentPersonReIDService:
         self._detect_states: dict[tuple[int, int], _DetectTrackState] = {}
         self._processed_events: set[int] = set()
         self._pending_retries: dict[tuple[int, int], _PendingRetry] = {}
+        # Ephemeral, session-scoped learned appearance profiles.  The permanent DB is
+        # still used for history, but these samples are the only ones eligible for
+        # adaptive live learning in the active run.
+        self._active_run_id: int | None = None
+        self._session_min_person_id: int = 0
+        self.session_labels: Any = None
+        self._learned_profiles: dict[int, dict[str, Any]] = {}
+        self._identity_status: dict[tuple[int, int], str] = {}
+        self._async_lock = threading.Lock()
+        self._async_event = threading.Event()
+        self._async_pending: dict[int, tuple[Any, ...]] = {}
+        self._async_stop = threading.Event()
+        self._async_thread: threading.Thread | None = None
+
+    def _session_person_label_num(self, run_id: int | None, pid: int | None) -> int | str:
+        if pid is None:
+            return "?"
+        if run_id and self.session_labels is not None:
+            lbl = self.session_labels.label(run_id, pid, "")
+            if lbl.startswith("Person "):
+                return lbl.split(" ", 1)[1]
+        return int(pid)
+
+    def start_async_worker(self) -> None:
+        with self._async_lock:
+            if self._async_thread is not None and self._async_thread.is_alive():
+                return
+            self._async_stop.clear()
+            self._async_thread = threading.Thread(target=self._async_worker_loop, name="osnet-reid-worker", daemon=True)
+            self._async_thread.start()
+
+    def stop_async_worker(self) -> None:
+        with self._async_lock:
+            self._async_pending.clear()
+            self._async_stop.set()
+            self._async_event.set()
+            t = self._async_thread
+            self._async_thread = None
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
+
+    def _async_worker_loop(self) -> None:
+        while not self._async_stop.is_set():
+            self._async_event.wait(timeout=0.25)
+            while not self._async_stop.is_set():
+                with self._async_lock:
+                    if not self._async_pending:
+                        self._async_event.clear()
+                        break
+                    cam_id = next(iter(self._async_pending))
+                    item = self._async_pending.pop(cam_id)
+                (
+                    _cam_id,
+                    tracked_copy,
+                    frame_bgr,
+                    now_dt,
+                    camera_name,
+                    allow_capture,
+                    run_id,
+                    extract_reid,
+                    match_identity,
+                ) = item
+                if run_id != self._active_run_id:
+                    continue
+                try:
+                    self.observe_frame(
+                        camera_id=_cam_id,
+                        tracked_persons=tracked_copy,
+                        frame_bgr=frame_bgr,
+                        now_dt=now_dt,
+                        camera_name=camera_name,
+                        allow_detection_capture=allow_capture,
+                        run_id=run_id,
+                        extract_reid=extract_reid,
+                        match_identity=match_identity,
+                    )
+                except Exception:
+                    logger.exception("Async OSNet Re-ID failed for camera %s", _cam_id)
+                    self.invalidate_camera(_cam_id)
+
+    def enqueue_observe_frame(
+        self,
+        camera_id: int,
+        tracked_persons: list[TrackedPerson],
+        frame_bgr: np.ndarray,
+        now_dt: datetime,
+        camera_name: str = "",
+        allow_detection_capture: bool = False,
+        run_id: int | None = None,
+        extract_reid: bool = True,
+        match_identity: bool = True,
+    ) -> None:
+        """Coalescing non-blocking queue keeping at most one pending frame per camera."""
+        if not tracked_persons or frame_bgr is None or frame_bgr.size == 0:
+            self.apply_live_identities(camera_id, tracked_persons, run_id=run_id)
+            return
+        self.start_async_worker()
+        cloned = [replace(p) for p in tracked_persons]
+        with self._async_lock:
+            self._async_pending[int(camera_id)] = (
+                int(camera_id),
+                cloned,
+                frame_bgr.copy(),
+                now_dt,
+                camera_name,
+                allow_detection_capture,
+                run_id,
+                extract_reid,
+                match_identity,
+            )
+            self._async_event.set()
+        self.apply_live_identities(camera_id, tracked_persons, run_id=run_id)
+
+    def apply_live_identities(
+        self,
+        camera_id: int,
+        tracked_persons: list[TrackedPerson],
+        run_id: int | None = None,
+    ) -> None:
+        """Populate cached Re-ID labels, scores, and live progress onto tracked persons in O(N)."""
+        eff_run = run_id if run_id is not None else self._active_run_id
+        with self._lock:
+            for p in tracked_persons:
+                tid = int(p.track_id)
+                mapped = self._track_person_map.get((camera_id, tid))
+                if mapped:
+                    pid, label, sim, _ = mapped
+                    if eff_run and self.session_labels is not None:
+                        label = self.session_labels.label(eff_run, pid, label)
+                    p.identity_label = label
+                    p.identity_score = float(sim) if sim else None
+                elif not p.identity_label:
+                    p.identity_label = "Unknown"
+                    p.identity_score = None
+                live_status = self._identity_status.get((camera_id, tid))
+                if live_status:
+                    if not (mapped and live_status.startswith(("Detecting", "Person Detected"))):
+                        p.activity_message = live_status
+                elif mapped is None:
+                    p.activity_message = "Detecting Person"
 
     def update_config(
         self,
@@ -214,22 +354,61 @@ class PermanentPersonReIDService:
             if snapshot_config is not None:
                 self.snapshot_config = snapshot_config
 
-    def reset_runtime_caches(self) -> None:
-        """Clear ephemeral per-run buffers without touching the persistent permanent person DB."""
+    def reset_runtime_caches(self, run_id: int | None = None) -> None:
+        """Clear ephemeral per-run buffers without touching persistent person DB history."""
+        with self._async_lock:
+            self._async_pending.clear()
         with self._lock:
             self._recent_frames.clear()
             self.verified_samples.clear()
             if self.cross_camera is not None:
-                with self.cross_camera.lock:
-                    self.cross_camera.windows.clear()
-                    self.cross_camera.history.clear()
-                    self.cross_camera.last_frame.clear()
+                if run_id is not None and hasattr(self.cross_camera, "begin_session"):
+                    self.cross_camera.begin_session(run_id)
+                else:
+                    with self.cross_camera.lock:
+                        self.cross_camera.windows.clear()
+                        self.cross_camera.history.clear()
+                        self.cross_camera.last_frame.clear()
             self._visible.clear()
             self._gallery.clear()
             self._session_person_map.clear()
             self._track_person_map.clear()
             self._detect_states.clear()
             self._pending_retries.clear()
+            self._active_run_id = run_id
+            if run_id is not None:
+                self._session_min_person_id = max(
+                    (int(p["person_id"]) for p in self.person_db.list_persons(include_embeddings=False)),
+                    default=0,
+                )
+            else:
+                self._session_min_person_id = 0
+            self._learned_profiles.clear()
+            self._identity_status.clear()
+
+    def set_identity_status(self, camera_id: int, track_id: int, status: str) -> None:
+        with self._lock:
+            self._identity_status[(int(camera_id), int(track_id))] = status
+
+    def identity_status(self, camera_id: int, track_id: int) -> str | None:
+        with self._lock:
+            return self._identity_status.get((int(camera_id), int(track_id)))
+
+    def _learn_observation(self, pid: int, embedding: list[float] | None,
+                           features: dict[str, Any], camera_id: int, track_id: int,
+                           quality: float) -> None:
+        """Add a deduplicated, quality-approved observation to the live profile."""
+        if not embedding or quality < 0.35:
+            return
+        with self._lock:
+            profile = self._learned_profiles.setdefault(pid, {"embeddings": [], "features": features,
+                                                               "cameras": set(), "tracks": set()})
+            if any(_cosine_similarity(embedding, old) > 0.995 for old in profile["embeddings"]):
+                return
+            if len(profile["embeddings"]) < 12:
+                profile["embeddings"].append(list(embedding))
+            profile["cameras"].add(int(camera_id))
+            profile["tracks"].add((int(camera_id), int(track_id)))
 
     def invalidate_camera(self, camera_id: int) -> None:
         """Discard stale track evidence if a camera's identity pass failed."""
@@ -284,9 +463,10 @@ class PermanentPersonReIDService:
             if verified_entry is not None:
                 v_pid, v_score, _ = verified_entry
                 if v_pid is not None:
+                    num = self._session_person_label_num(self._active_run_id, v_pid)
                     return {
                         "person_id": int(v_pid),
-                        "person_label": f"Person {int(v_pid)}",
+                        "person_label": f"Person {num}",
                         "matching_status": "Matched",
                         "similarity": float(v_score) if v_score is not None else None,
                         "snapshot_path": snap_path,
@@ -475,6 +655,9 @@ class PermanentPersonReIDService:
 
             if allow_detection_capture and frame_bgr is not None and frame_bgr.size > 0:
                 for p in tracked_persons:
+                    dkey = (camera_id, int(p.track_id))
+                    if self.cross_camera is None and dkey not in self._identity_status and dkey not in self._track_person_map:
+                        self._identity_status[dkey] = "Detecting Person"
                     bw = p.bbox[2] - p.bbox[0]
                     bh = p.bbox[3] - p.bbox[1]
                     if bw < 20.0 or bh < 50.0:
@@ -504,6 +687,9 @@ class PermanentPersonReIDService:
 
         # Execute live detection snap / person_db storage / periodic recheck
         for person, is_recheck in detect_tasks:
+            dkey = (camera_id, int(person.track_id))
+            if self.cross_camera is None and not is_recheck and dkey not in self._track_person_map:
+                self.set_identity_status(camera_id, int(person.track_id), "Capturing Appearance")
             self._process_detection_and_recheck(
                 camera_id=camera_id,
                 camera_name=camera_name or f"Camera {camera_id}",
@@ -541,6 +727,12 @@ class PermanentPersonReIDService:
                     elif not p.identity_label:
                         p.identity_label = "Unknown"
                         p.identity_score = None
+                live_status = self._identity_status.get((camera_id, tid))
+                if live_status and not (pid is not None and live_status.startswith(("Detecting", "Person Detected"))):
+                    if "UNCERTAIN" in str(msg) and "UNCERTAIN" not in live_status:
+                        p.activity_message = f"{msg} | {live_status}"
+                    else:
+                        p.activity_message = live_status
 
                 if pid is not None or act_status == ActivityStatus.PENDING_VERIFICATION.value:
                     prev_act = dst.last_activity_status if dst is not None else ""
@@ -639,11 +831,17 @@ class PermanentPersonReIDService:
         )
         features = extract_appearance_features(seg.raw_crop_bgr, mask_crop=seg.mask_crop)
         emb_input = seg.isolated_crop_bgr if seg.segmented else seg.raw_crop_bgr
+        emb_mask = seg.mask_crop if seg.segmented else None
         emb_list: list[float] | None = None
         try:
-            encoded = self.encoder(emb_input)
-            if encoded is None and seg.segmented:
-                encoded = self.encoder(seg.raw_crop_bgr)
+            if isinstance(self.encoder, Encoder):
+                encoded = self.encoder(emb_input, mask=emb_mask)
+                if encoded is None and seg.segmented:
+                    encoded = self.encoder(seg.raw_crop_bgr)
+            else:
+                encoded = self.encoder(emb_input)
+                if encoded is None and seg.segmented:
+                    encoded = self.encoder(seg.raw_crop_bgr)
             if encoded is not None and len(encoded) >= 1 and encoded[0] is not None:
                 deep = np.asarray(encoded[0], dtype=np.float32).ravel()
                 if deep.size > 0 and np.linalg.norm(deep) > 1e-8:
@@ -697,6 +895,9 @@ class PermanentPersonReIDService:
         # Adapted from Surendirakrishna/reidentification's top_k_tracks strategy.
         with self._lock:
             tracks = [list(samples) for samples in self._gallery.get(person["person_id"], {}).values()]
+            learned = list((self._learned_profiles.get(person["person_id"]) or {}).get("embeddings") or [])
+        if not tracks and learned:
+            tracks = [learned]
         scores = [np.mean(sorted((_cosine_similarity(emb_list, e) for e in samples),
                                  reverse=True)[:3]) for samples in tracks or [p_embs]]
         deep_sim = float(np.mean(sorted(scores, reverse=True)[:3]))
@@ -726,6 +927,8 @@ class PermanentPersonReIDService:
     ) -> tuple[int | None, str, str, float, str]:
         """Match against registered permanent people without ever forcing a dubious identity."""
         persons = self.person_db.list_persons(include_embeddings=True)
+        if self._active_run_id is not None and self._session_min_person_id > 0:
+            persons = [p for p in persons if int(p["person_id"]) > self._session_min_person_id]
         with self._lock:
             occupied = {v[0] for (cam, tid), v in self._track_person_map.items()
                         if cam == camera_id and tid != track_id and tid in self._visible.get(cam, ())}
@@ -1422,12 +1625,17 @@ class PermanentPersonReIDService:
             iso_to_save = np.dstack((sample.image, mask_crop))
             seg_status = "SEGMENTED"
         else:
+            self.set_identity_status(camera_id, int(person.track_id), "Extracting Features")
             seg, features, emb_list = self._extract_features_and_embedding(frame_bgr, person.bbox)
             iso_to_save = seg.isolated_rgba if seg.isolated_rgba is not None else seg.isolated_crop_bgr
             mask_crop = seg.mask_crop
             seg_status = seg.status
         if emb_list is None:
+            self.set_identity_status(camera_id, int(person.track_id), "Identification Failed")
             return None
+
+        if self.cross_camera is None and (camera_id, int(person.track_id)) not in self._track_person_map:
+            self.set_identity_status(camera_id, int(person.track_id), "Identifying Person")
 
         session_id = session.id if session is not None else None
         candidates = self._collect_track_candidates(
@@ -1472,6 +1680,8 @@ class PermanentPersonReIDService:
         updated_status = default_status
 
         if verif_status == "NEW_PERSON_REGISTERED":
+            if self.cross_camera is None and (camera_id, int(person.track_id)) not in self._track_person_map:
+                self.set_identity_status(camera_id, int(person.track_id), "Identifying Person")
             created = self.person_db.register_new_person(
                 timestamp=now_dt,
                 vault_status=default_status,
@@ -1491,6 +1701,8 @@ class PermanentPersonReIDService:
             prev_status = default_status
             updated_status = default_status
         elif verif_status == "MATCHED_EXISTING" and pid is not None:
+            if self.cross_camera is None and (camera_id, int(person.track_id)) not in self._track_person_map:
+                self.set_identity_status(camera_id, int(person.track_id), "Identifying Person")
             updated_status = "INSIDE" if session is not None else (prev_status or default_status)
             emb_to_store = None if (is_recheck and sim >= 0.96) else emb_list
             self.person_db.update_person_observation(
@@ -1530,8 +1742,13 @@ class PermanentPersonReIDService:
             if pid is not None:
                 self._track_person_map[dkey] = (pid, label, round(float(sim), 4), now_m)
                 self._remember(pid, camera_id, person.track_id, emb_list)
+                self._learn_observation(pid, emb_list, features, camera_id, person.track_id, assessment.quality_score)
+                disp_num = self._session_person_label_num(run_id, pid)
+                self._identity_status[dkey] = f"Person {disp_num} Identified"
                 if session_id is not None:
                     self._session_person_map[session_id] = (pid, label)
+            else:
+                self._identity_status[dkey] = "UNCERTAIN | Unknown Person"
             should_log_report = (not dst.report_logged) or resolved_after_unknown
             if should_log_report:
                 dst.report_logged = True

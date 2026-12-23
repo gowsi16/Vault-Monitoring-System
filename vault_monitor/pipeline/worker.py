@@ -77,6 +77,7 @@ class CameraProcessingWorker:
         recording_enabled: bool = True,
         stage_checker: Callable[[str], bool] | None = None,
         tamper_detector: CameraTamperDetector | None = None,
+        inference_gate: threading.Semaphore | None = None,
     ) -> None:
         self.camera_id = camera_id
         self.camera_role = camera_role
@@ -95,6 +96,7 @@ class CameraProcessingWorker:
         self._on_frame_processed = on_frame_processed
         self.stage_checker = stage_checker
         self.tamper_detector = tamper_detector
+        self.inference_gate = inference_gate
 
         self._recording_enabled: bool = recording_enabled
         self.frame_lock = threading.RLock()
@@ -113,6 +115,7 @@ class CameraProcessingWorker:
         self._lock = threading.Lock()
         self._latest_view = CameraProcessedView(camera_id=camera_id)
         self._last_processed_seq: int = -1
+        self._schedule_offset = (camera_id - 1) * (1.0 / self.inference_fps) / 5.0
 
     def _stage_enabled(self, key: str) -> bool:
         return True if self.stage_checker is None else bool(self.stage_checker(key))
@@ -260,6 +263,8 @@ class CameraProcessingWorker:
         camera_name: str,
         now_dt: datetime | None = None,
         now_mono: float | None = None,
+        *,
+        async_reid: bool = False,
     ) -> CameraProcessedView:
         """Process one frame synchronously (used by worker thread and deterministic tests)."""
         t0 = time.perf_counter()
@@ -446,17 +451,30 @@ class CameraProcessingWorker:
             bundle.local.skip = False
         if self.person_reid is not None and (is_doorway_camera or crossing_results):
             try:
-                self.person_reid.observe_frame(
-                    self.camera_id,
-                    tracked,
-                    frame,
-                    now_dt,
-                    camera_name=camera_name,
-                    allow_detection_capture=True,
-                    run_id=eff_run_id,
-                    extract_reid=reid_enabled,
-                    match_identity=match_enabled,
-                )
+                if async_reid and not crossing_results and reid_enabled and match_enabled:
+                    self.person_reid.enqueue_observe_frame(
+                        self.camera_id,
+                        tracked,
+                        frame,
+                        now_dt,
+                        camera_name=camera_name,
+                        allow_detection_capture=True,
+                        run_id=eff_run_id,
+                        extract_reid=reid_enabled,
+                        match_identity=match_enabled,
+                    )
+                else:
+                    self.person_reid.observe_frame(
+                        self.camera_id,
+                        tracked,
+                        frame,
+                        now_dt,
+                        camera_name=camera_name,
+                        allow_detection_capture=True,
+                        run_id=eff_run_id,
+                        extract_reid=reid_enabled,
+                        match_identity=match_enabled,
+                    )
             except Exception:
                 # A failed appearance observation must not discard a confirmed crossing
                 # or associate it with a stale identity from an earlier frame.
@@ -512,6 +530,8 @@ class CameraProcessingWorker:
         return view
 
     def _run(self) -> None:
+        if self._schedule_offset:
+            self._stop_event.wait(self._schedule_offset)
         while not self._stop_event.is_set():
             try:
                 self._poll_frame()
@@ -524,7 +544,6 @@ class CameraProcessingWorker:
         t0 = time.monotonic()
         pkt = self.camera_manager.get_latest_frame(self.camera_id)
         if pkt is not None and pkt.sequence != self._last_processed_seq:
-            self._last_processed_seq = pkt.sequence
             cam_cfg = self.camera_manager.get_camera_status(self.camera_id)
             cam_name = cam_cfg.name if cam_cfg else f"Camera {self.camera_id}"
             try:
@@ -533,7 +552,15 @@ class CameraProcessingWorker:
                         return
                     if self._run_id and pkt.monotonic_ts < self.record_from:
                         return
-                    self.process_single_frame(pkt.frame, cam_name, pkt.timestamp, pkt.monotonic_ts)
+                    gate = self.inference_gate
+                    acquired = gate.acquire(blocking=False) if gate is not None else True
+                    if acquired:
+                        self._last_processed_seq = pkt.sequence
+                        try:
+                            self.process_single_frame(pkt.frame, cam_name, pkt.timestamp, pkt.monotonic_ts, async_reid=True)
+                        finally:
+                            if gate is not None:
+                                gate.release()
             except Exception as exc:
                 self.clear_live()
                 self.detection_status = "Inference Error"
