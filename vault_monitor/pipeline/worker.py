@@ -278,10 +278,10 @@ class CameraProcessingWorker:
 
         doorway = self.camera_role in (CameraRole.OUTSIDE_ROOM, CameraRole.VAULT_ROOM)
         tamper_status, tamper_detail = ("Disabled", "")
-        custom_tamper = self.policies and any(
+        custom_tamper = self.policies and self.policies.mode(self.camera_id) == "Custom" and any(
             r.tamper and r.camera == self.camera_id and r.role == self.camera_role.value
             for r in self.policies.rules)
-        if doorway and self._recording_enabled and not custom_tamper:
+        if (doorway or self.camera_id in (1, 2)) and not custom_tamper:
             tamper_status, tamper_detail = self._evaluate_tampering(frame, now_dt, camera_name)
 
         with self._lock:

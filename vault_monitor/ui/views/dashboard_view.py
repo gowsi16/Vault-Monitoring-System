@@ -26,6 +26,8 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -359,8 +361,6 @@ class CameraFullScreenDialog(QDialog):
             if (roi_cfg.inner_line and roi_cfg.inner_line.enabled)
             else ("Legacy" if (lines.exit_line and lines.exit_line.enabled) else "Not drawn")
         )
-        pend_in = occ.get("pending_entries_count", 0)
-        pend_out = occ.get("pending_exits_count", 0)
         live_states = ", ".join(
             f"ID:{t['track_id']}={t['state']}"
             for t in occ.get("live_tracks_details", [])
@@ -377,7 +377,7 @@ class CameraFullScreenDialog(QDialog):
             f"Stream Name: {cam.name if cam else f'Camera {self.camera_id:02d}'}  |  Run: {sess_txt}\n"
             f"Resolution: {res_txt}  |  Actual FPS: {cam.actual_fps if cam else 0.0:.1f} (Cfg {cam.fps if cam else 15})\n"
             f"AI Engine: {s['active_model']} ({s['active_device']}) | Tracker: {s['ai']['tracker_type']}\n"
-            f"AI Latency: {inf_ms:.1f} ms  |  Pending In/Out: {pend_in}/{pend_out}\n"
+            f"AI Latency: {inf_ms:.1f} ms\n"
             f"Zones: Doorway [{dw_txt}] | Inside [{in_reg_txt}] | Outside [{out_reg_txt}] | Outer [{out_txt}] | Inner [{in_txt}]\n"
             f"Live States: {live_states}"
         )
@@ -534,10 +534,10 @@ class _CameraPreviewCard(QFrame):
 
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
-        if camera_id == 1:
+        if camera_id == 2:
             title_txt = "Camera 1 – Outside Preview"
             t_col = "#F8FAFC"
-        elif camera_id == 2:
+        elif camera_id == 1:
             title_txt = "Camera 2 – Inside Preview"
             t_col = "#4ADE80"
         else:
@@ -547,7 +547,7 @@ class _CameraPreviewCard(QFrame):
         self.title_lbl.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {t_col};")
 
         self.count_lbl = QLabel(
-            "Outside Count: 0" if camera_id == 1 else ("Inside Count: 0" if camera_id == 2 else "Live Count: 0")
+            "Outside Count: 0" if camera_id == 2 else ("Inside Count: 0" if camera_id == 1 else "Live Count: 0")
         )
         self.count_lbl.setStyleSheet("font-weight: 600; font-size: 12px; color: #F8FAFC;")
         self.fps_lbl = QLabel("0.0 FPS")
@@ -696,8 +696,7 @@ class DashboardView(QWidget):
         self.card_arrivals = StatCard("Live Outside", "0", "Outside Room live", "#3B82F6", compact=True)
         self.card_entries = StatCard("Confirmed Entries", "0", "Doorway entries", "#22C55E", compact=True)
         self.card_exits = StatCard("Confirmed Exits", "0", "Doorway exits", "#FB923C", compact=True)
-        self.card_pending = StatCard("Pending Crossings", "0", "Doorway: 0 in / 0 out", "#F59E0B", compact=True)
-        for c in (self.card_inside, self.card_arrivals, self.card_entries, self.card_exits, self.card_pending):
+        for c in (self.card_inside, self.card_arrivals, self.card_entries, self.card_exits):
             kpi_row.addWidget(c)
         root.addLayout(kpi_row)
 
@@ -793,11 +792,65 @@ class DashboardView(QWidget):
         self.bottom_tabs = QTabWidget()
         self.bottom_tabs.addTab(self.person_monitoring_table, "Person Monitoring Table")
         self.bottom_tabs.addTab(bottom_container, "Snapshots && Live Activity")
+        self.verification_tree = QTreeWidget()
+        self.verification_tree.setHeaderLabels(["Process Verification", "Status / Time", "Camera / Reason"])
+        self.verification_tree.setRootIsDecorated(True)
+        self.bottom_tabs.addTab(self.verification_tree, "Process Verification")
 
         splitter.addWidget(self.bottom_tabs)
         splitter.setChildrenCollapsible(False)
         splitter.setSizes([430, 230])
         root.addWidget(splitter, 1)
+
+    def _refresh_process_verification(self, run_id: int | None) -> None:
+        """Render only persisted/live evidence; no synthetic completion is created."""
+        tree = self.verification_tree
+        collapsed = {tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount())
+                     if not tree.topLevelItem(i).isExpanded()}
+        tree.clear()
+        sessions = self.coordinator.db.get_active_sessions(run_id=run_id) if run_id else []
+        records = self.coordinator.process_verification.list_for_run(run_id) if hasattr(self.coordinator, "process_verification") else []
+        by_person = {}
+        for rec in records:
+            by_person.setdefault(rec.get("person_id"), {})[rec["step"]] = rec
+        people = {}
+        for session in sessions:
+            pid = session.permanent_person_id
+            if not pid:
+                continue
+            people[pid] = session.person_label or f"Person {pid}"
+        for camera, worker in self.coordinator.workers.items():
+            for person in worker.get_latest_view().tracked_persons:
+                identity = self.coordinator.person_reid.get_person_for_track(camera, person.track_id)
+                pid = identity.get("person_id") if identity else None
+                key = pid if pid else (camera, person.track_id)
+                people[key] = (self.coordinator.session_labels.label(run_id, pid, f"Person {pid}")
+                               if pid else f"Identifying — Camera {camera}, Track {person.track_id}")
+        for pid in by_person:
+            if pid:
+                people.setdefault(pid, self.coordinator.session_labels.label(run_id, pid, f"Person {pid}"))
+        if not people:
+            people[None] = "Workflow checklist — waiting for detections"
+        for pid, label in people.items():
+            root = QTreeWidgetItem([label, "", ""])
+            tree.addTopLevelItem(root)
+            person_records = by_person.get(pid, {})
+            for group, steps in (("Entrance Process", ("approaching_detected", "entrance_count_updated", "before_id_snapshot", "id_presentation_detected", "id_card_snapshot", "id_ocr_completed", "entry_movement_detected", "entry_confirmed")),
+                                 ("Vault Monitoring", ("inside_vault_detected", "person_identity_maintained", "occupancy_updated", "dwell_monitoring_started", "monitoring_active")),
+                                 ("Exit Process", ("exit_movement_detected", "exit_line_crossed", "outside_region_confirmed", "exit_confirmed", "exit_snapshot", "exit_timestamp", "dwell_calculated", "occupancy_updated"))):
+                group_item = QTreeWidgetItem([group, "", ""])
+                root.addChild(group_item)
+                for step in steps:
+                    rec = person_records.get(step)
+                    if rec:
+                        when = rec["timestamp"].strftime("%Y-%m-%d %H:%M:%S") if rec.get("timestamp") else ""
+                        reason = rec.get("failure_reason", "")
+                        child = QTreeWidgetItem([step.replace("_", " ").title(), rec["status"] + (f" | {when}" if when else ""), f"Cam {rec.get('camera_id') or '-'}{(': ' + reason) if reason else ''}"])
+                    else:
+                        child = QTreeWidgetItem([step.replace("_", " ").title(), "PENDING", ""])
+                    group_item.addChild(child)
+                group_item.setExpanded(True)
+            root.setExpanded(label not in collapsed)
 
     def open_gallery(self):
         from .snapshots_view import SnapshotsView
@@ -1052,7 +1105,8 @@ class DashboardView(QWidget):
                     card.status_lbl.setText("Disabled")
                 if worker:
                     policies = self.coordinator.policies.assigned(worker)
-                    rules = f"{len(policies)} custom" if cid in self.coordinator.vault_ids | self.coordinator.outside_ids else "Off"
+                    mode = self.coordinator.policies.mode(cid)
+                    rules = f"{len(policies)} custom" if mode == "Custom" else "Default"
                     card.fps_lbl.setText(f"{cam.actual_fps:.1f} FPS | {worker.detection_status} | Rules {rules}")
                     card.fps_lbl.setToolTip(f"{worker.assignment} | {inf_ms:.1f} ms")
             else:
@@ -1183,20 +1237,18 @@ class DashboardView(QWidget):
                 self.person_cards.addItem(item)
             self.person_cards.hide()
 
+        self._refresh_process_verification(disp_run_id)
+
         last_en = occ.get("last_entry_timestamp")
         last_ex = occ.get("last_exit_timestamp")
         en_sub = f"Last: {last_en.strftime('%H:%M:%S') if hasattr(last_en, 'strftime') else last_en}" if last_en else "Complete doorway entries"
         ex_sub = f"Last: {last_ex.strftime('%H:%M:%S') if hasattr(last_ex, 'strftime') else last_ex}" if last_ex else "Complete doorway exits"
-        pend_in = occ.get("pending_entries_count", 0)
-        pend_out = occ.get("pending_exits_count", 0)
-        pend_total = occ.get("pending_events_count", pend_in + pend_out)
 
         self.card_inside.set_data(str(occ["vault_visual_count"]), f"Open visits: {inside} | Unresolved: {occ['unresolved_visits']}")
         self.card_arrivals.set_data(
             str(occ["outside_room_occupancy"]),
             f"Entries/Exits: {occ['outside_entries_today']}/{occ['outside_exits_today']} | Arrivals: {occ['outside_arrivals_today']}",
         )
-        self.card_pending.set_data(str(pend_total), f"In doorway: {pend_in} in / {pend_out} out")
         counts = occ.get("camera_counts", {})
         for cid, card in self.camera_cards.items():
             prefix = "Outside " if cid in self.coordinator.outside_ids else "Inside " if cid in self.coordinator.vault_ids else ""

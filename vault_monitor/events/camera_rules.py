@@ -69,7 +69,16 @@ class CameraPolicies:
         self.db.set_setting("camera_rules", [r.model_dump(mode="json") for r in rules])
         self.rules = tuple(rules)
 
+    def mode(self, camera_id: int) -> str:
+        return str(self.db.get_setting(f"camera_rule_mode_{int(camera_id)}", "Default") or "Default")
+
+    def set_mode(self, camera_id: int, mode: str) -> None:
+        value = "Custom" if str(mode).lower() == "custom" else "Default"
+        self.db.set_setting(f"camera_rule_mode_{int(camera_id)}", value)
+
     def assigned(self, worker):
+        if self.mode(worker.camera_id) != "Custom":
+            return []
         return [r for r in self.rules if r.enabled and r.camera == worker.camera_id
                 and r.role == worker.camera_role.value]
 

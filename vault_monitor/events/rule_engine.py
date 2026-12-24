@@ -208,7 +208,7 @@ class RuleEngine:
                 cid = int(t.get("camera_id", 0))
                 tid = int(t.get("track_id", 0))
                 st = str(t.get("state", ""))
-                if cid in getattr(self, "outside_ids", {1}) and st in ("OUTSIDE", "APPROACHING", "APPROACHING_ENTRY", "ENTERING_DOORWAY", "INSIDE_ZONE"):
+                if cid in getattr(self, "outside_ids", {2}) and st in ("OUTSIDE", "APPROACHING", "APPROACHING_ENTRY", "ENTERING_DOORWAY", "INSIDE_ZONE"):
                     key = (eff_run or 0, cid, tid)
                     seen_out.add(key)
                     first_m = self._outside_track_first_seen.setdefault(key, now_m)

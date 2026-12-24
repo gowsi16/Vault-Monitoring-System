@@ -37,8 +37,8 @@ from vault_monitor.ui.branding import build_page_header
 from vault_monitor.ui.widgets.stat_card import status_pill_style
 
 _ROLE_CHOICES: tuple[tuple[str, CameraRole], ...] = (
-    ("Outside Vault", CameraRole.OUTSIDE_ROOM),
     ("Inside Vault Room", CameraRole.VAULT_ROOM),
+    ("Entrance Room", CameraRole.OUTSIDE_ROOM),
     ("Entrance", CameraRole.ENTRANCE),
     ("Corridor", CameraRole.CORRIDOR),
     ("Restricted Area", CameraRole.RESTRICTED_AREA),
@@ -200,6 +200,10 @@ class CameraConfigPanel(QFrame):
         form.addRow("ID / Name:", id_name_row)
         form.addRow("Role / Location:", role_loc_row)
         form.addRow("Type / State:", type_en_row)
+        self.rules_combo = QComboBox()
+        self.rules_combo.addItems(["Default", "Custom"])
+        self.rules_combo.setToolTip("Default uses built-in camera rules; Custom uses rules assigned in Rule Engine.")
+        form.addRow("Rules:", self.rules_combo)
         form.addRow("IP / RTSP URL:", net_row)
         form.addRow("Credentials:", cred_row)
         form.addRow("Resolution:", res_row)
@@ -296,6 +300,7 @@ class CameraConfigPanel(QFrame):
             self.capture_interval,
             self.reconnect_spin,
             self.enabled_chk,
+            self.rules_combo,
             self.browse_btn,
             self.sim_btn,
             self.save_btn,
@@ -330,6 +335,7 @@ class CameraConfigPanel(QFrame):
         self.timeout_spin.setValue(cam.connection_timeout_sec)
         self.reconnect_spin.setValue(float(getattr(cam, "reconnect_interval_sec", 3.0) or 3.0))
         self.enabled_chk.setChecked(cam.enabled)
+        self.rules_combo.setCurrentText(self.coordinator.policies.mode(self.camera_id))
         self.refresh_status()
 
     def refresh_status(self) -> None:
@@ -357,7 +363,7 @@ class CameraConfigPanel(QFrame):
                 self.type_combo.setCurrentIndex(t_idx)
 
     def _fill_synthetic(self) -> None:
-        self.rtsp_edit.setText("sim://outside" if self.camera_id == 1 else ("sim://vault" if self.camera_id == 2 else f"sim://cam{self.camera_id}"))
+        self.rtsp_edit.setText("sim://vault" if self.camera_id == 1 else ("sim://outside" if self.camera_id == 2 else f"sim://cam{self.camera_id}"))
         self.ip_edit.setText("")
         t_idx = self.type_combo.findText("Synthetic Stream")
         if t_idx >= 0:
@@ -431,6 +437,7 @@ class CameraConfigPanel(QFrame):
             enabled=self.enabled_chk.isChecked(),
         )
         saved = self.coordinator.configure_camera(cfg, snapshot_interval=self.capture_interval.value())
+        self.coordinator.policies.set_mode(self.camera_id, self.rules_combo.currentText())
         self.rtsp_edit.setText(saved.rtsp_url_masked)
         self.pass_edit.clear()
         self.result_lbl.setText("Configuration applied to this camera." if self.coordinator._active_run

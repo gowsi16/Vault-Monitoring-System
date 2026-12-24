@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -107,11 +108,13 @@ class DatabaseManager:
     def _seed_defaults(self) -> None:
         with self._lock, self._session() as db:
             defaults = [
-                (1, "Camera 01 - Outside Room", CameraRole.OUTSIDE_ROOM.value, "Vault Outside Approach", "POLYGON"),
-                (2, "Camera 02 - Inside Vault Room", CameraRole.VAULT_ROOM.value, "Inside Vault Interior", "DUAL_LINES"),
+                (1, "Camera 01 - Inside Vault Room", CameraRole.VAULT_ROOM.value, "Vault Room Interior", "DUAL_LINES"),
+                (2, "Camera 02 - Entrance Room", CameraRole.OUTSIDE_ROOM.value, "Vault Entrance Approach", "POLYGON"),
             ]
             for cam_id, name, role, location, roi_type in defaults:
                 if db.get(CameraModel, cam_id) is None:
+                    env_url = os.environ.get(f"VAULT_CAMERA{cam_id}_RTSP_URL", "").strip()
+                    clean_url, env_user, env_pass = strip_rtsp_credentials(env_url)
                     db.add(
                         CameraModel(
                             id=cam_id,
@@ -120,9 +123,9 @@ class DatabaseManager:
                             location=location,
                             camera_type="RTSP IP Camera",
                             ip_address="",
-                            rtsp_url="",
-                            username_enc="",
-                            password_enc="",
+                            rtsp_url=clean_url,
+                            username_enc=self.cipher.encrypt(env_user) if env_user else "",
+                            password_enc=self.cipher.encrypt(env_pass) if env_pass else "",
                             resolution_width=1280,
                             resolution_height=720,
                             fps=15,
@@ -147,6 +150,12 @@ class DatabaseManager:
                             reference_height=720,
                         )
                     )
+            # Migrate the original two-camera preset once. Custom camera roles
+            # are left untouched; only the shipped legacy names are remapped.
+            cam1, cam2 = db.get(CameraModel, 1), db.get(CameraModel, 2)
+            if cam1 and cam2 and cam1.name == "Camera 01 - Outside Room" and cam2.name == "Camera 02 - Inside Vault Room":
+                cam1.name, cam1.role, cam1.location = defaults[0][1], defaults[0][2], defaults[0][3]
+                cam2.name, cam2.role, cam2.location = defaults[1][1], defaults[1][2], defaults[1][3]
             db.commit()
 
     # ---------- Cameras ----------
@@ -172,9 +181,9 @@ class DatabaseManager:
             for cam_id in range(1, cnt + 1):
                 if db.get(CameraModel, cam_id) is None:
                     if cam_id == 1:
-                        role, loc, rtype = CameraRole.OUTSIDE_ROOM.value, "Outside Room", "POLYGON"
-                    elif cam_id == 2:
                         role, loc, rtype = CameraRole.VAULT_ROOM.value, "Inside Vault Room", "DUAL_LINES"
+                    elif cam_id == 2:
+                        role, loc, rtype = CameraRole.OUTSIDE_ROOM.value, "Entrance Room", "POLYGON"
                     else:
                         role, loc, rtype = CameraRole.GENERAL_MONITORING.value, f"Security Zone {cam_id:02d}", "COMBINED"
                     db.add(
@@ -233,10 +242,19 @@ class DatabaseManager:
             row = db.get(CameraModel, camera_id)
             if not row:
                 return None
+            env_url = os.environ.get(f"VAULT_CAMERA{camera_id}_RTSP_URL", "").strip()
             username = self.cipher.decrypt(row.username_enc)
             password = self.cipher.decrypt(row.password_enc)
+            resolved_url = row.rtsp_url
+            if not resolved_url and env_url:
+                # Environment defaults are read-only fallbacks and never logged
+                # or persisted, so credentials remain outside source control.
+                row_url, env_user, env_pass = strip_rtsp_credentials(env_url)
+                resolved_url = row_url
+                username = env_user
+                password = env_pass
             full_url = build_rtsp_url(
-                rtsp_url=row.rtsp_url,
+                rtsp_url=resolved_url,
                 ip_address=row.ip_address,
                 username=username,
                 password=password,

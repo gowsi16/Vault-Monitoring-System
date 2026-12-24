@@ -234,6 +234,21 @@ class SecurityEventModel(Base):
     event_status = Column(String(40), default="Open", nullable=False, index=True)
 
 
+class ProcessVerificationModel(Base):
+    """Persistent audit trail for each required person workflow step."""
+    __tablename__ = "process_verification"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    run_id = Column(Integer, nullable=True, index=True)
+    person_id = Column(Integer, nullable=True, index=True)
+    track_id = Column(Integer, nullable=True, index=True)
+    step = Column(String(80), nullable=False, index=True)
+    status = Column(String(20), nullable=False, index=True)
+    timestamp = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    camera_id = Column(Integer, nullable=True, index=True)
+    failure_reason = Column(Text, default="", nullable=False)
+
+
 class ApplicationSettingModel(Base):
     __tablename__ = "application_settings"
 

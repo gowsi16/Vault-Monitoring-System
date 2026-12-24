@@ -1,7 +1,7 @@
 """Session-local appearance matching. Only camera workers call inference."""
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Lock
+from threading import Lock, RLock
 import logging
 import cv2
 import numpy as np
@@ -105,6 +105,55 @@ class Encoder:
 
 def similarity(a, b):
     return float(.9 * (a[0] @ b[0]) + .1 * (a[1] @ b[1]))
+
+
+class GlobalIdentityManager:
+    """Session-scoped, thread-safe appearance identity authority.
+
+    Camera tracker IDs are deliberately only keys in ``track_map``; they are
+    never used as person numbers.  An identity is immutable until ``reset``.
+    """
+    def __init__(self, encoder, threshold=.78, margin=.06, min_observations=2):
+        self.encode = encoder
+        self.threshold = float(threshold)
+        self.margin = float(margin)
+        self.min_observations = max(1, int(min_observations))
+        self._lock = RLock()
+        self.reset()
+
+    def reset(self):
+        with getattr(self, "_lock", RLock()):
+            self.next_id = 1
+            self.identities = {}
+            self.track_map = {}
+
+    def _score(self, sample, profile):
+        return similarity(sample, profile["sample"])
+
+    def identify(self, camera_id, track_id, sample, now=None):
+        if sample is None:
+            return None, 0.0, "Identifying"
+        with self._lock:
+            ranked = sorted(((self._score(sample, p), pid)
+                             for pid, p in self.identities.items()), reverse=True)
+            best = ranked[0] if ranked else (0.0, None)
+            second = ranked[1][0] if len(ranked) > 1 else -1.0
+            pid = best[1] if best[1] is not None and best[0] >= self.threshold and best[0] - second >= self.margin else None
+            if pid is None:
+                pid = self.next_id
+                self.next_id += 1
+                self.identities[pid] = {"sample": sample, "observations": 1, "confidence": 0.0,
+                                       "history": [(camera_id, track_id, now)]}
+                status = "Identifying"
+            else:
+                entry = self.identities[pid]
+                entry["sample"] = sample
+                entry["observations"] += 1
+                entry["confidence"] = max(entry["confidence"], best[0])
+                entry["history"].append((camera_id, track_id, now))
+                status = "Reidentified" if entry["observations"] > self.min_observations else "Identified"
+            self.track_map[(int(camera_id), int(track_id))] = pid
+            return pid, float(best[0]), status
 
 
 @dataclass

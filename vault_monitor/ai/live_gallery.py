@@ -286,9 +286,9 @@ class Gallery:
     def get_track_matching_progress(self, camera_id: int, track_id: int) -> tuple[int, int]:
         """Return (collected_samples, required_samples) for an active camera track."""
         required = (
-            (self.options.references if camera_id in getattr(self, "outside_ids", {1}) else self.options.observations)
+            (self.options.references if camera_id in getattr(self, "outside_ids", {2}) else self.options.observations)
             if self.options
-            else (5 if camera_id in getattr(self, "outside_ids", {1}) else 3)
+            else (5 if camera_id in getattr(self, "outside_ids", {2}) else 3)
         )
         with self.lock:
             window = self.windows.get((camera_id, track_id))
@@ -307,7 +307,7 @@ class Gallery:
         return sid, score
 
     def decide(self, cam, samples, stamp, first_seen, enroll, *, occupied_pids=()):
-        outside = cam in getattr(self, "outside_ids", {1})
+        outside = cam in getattr(self, "outside_ids", {2})
         required = (self.options.references if outside else self.options.observations) if self.options else (5 if outside else 3)
         if len(samples) < required:
             return None, None
@@ -384,12 +384,22 @@ class Gallery:
             and agreed == 0
             and float(np.mean(vectors @ center)) >= 0.78
         )
-        if can_enroll_novel or can_enroll_distinct:
+        # Ambiguous appearance is not evidence of a new person. Repeated
+        # borderline observations must remain unresolved instead of spawning IDs.
+        if can_enroll_novel:
             permanent = enroll(sample_list) if enroll else None
-            pid = self.db.execute(
-                "INSERT INTO profiles VALUES(?,?,?,?,?)",
-                (permanent, first_seen, stamp, center.tobytes(), self.current_run_id),
-            ).lastrowid
+            # The gallery key must be the application's permanent person ID.
+            # Previously SQLite allocated an independent rowid here, allowing
+            # a cross-camera gallery ID to diverge from the person DB/report ID.
+            # That divergence is a direct source of apparent identity changes.
+            if permanent is None:
+                logger.error("Cannot enroll gallery identity without permanent person ID")
+                return None, score
+            self.db.execute(
+                "INSERT OR REPLACE INTO profiles(id,first_seen,last_seen,vector,run_id) VALUES(?,?,?,?,?)",
+                (int(permanent), first_seen, stamp, center.tobytes(), self.current_run_id),
+            )
+            pid = int(permanent)
             for sample in sample_list:
                 png = cv2.imencode(".png", sample.image)[1].tobytes()
                 self.db.execute("INSERT INTO samples VALUES(?,?,?,?)",
@@ -424,7 +434,7 @@ class Gallery:
                             self._last_reid_ts.pop(key, None)
 
         answers = {}
-        outside = cam in getattr(self, "outside_ids", {1})
+        outside = cam in getattr(self, "outside_ids", {2})
         required = (self.options.references if outside else self.options.observations) if self.options else (5 if outside else 3)
         maxlen = max(self.options.references if self.options else 5, required + 2, 6)
         visible_pids: set[int] = set()
@@ -472,7 +482,7 @@ class Gallery:
                 sample.captured = captured
                 window.append(sample)
                 first_seen = self.history.get(key, (None, None, stamp))[2]
-                blocked_pids = {p for p, owner in prior_owners.items() if owner != tid}
+                blocked_pids = {p for p, owner in prior_owners.items() if owner != tid} | visible_pids
                 pid, score = self.decide(cam, window, stamp, first_seen, enroll, occupied_pids=blocked_pids)
                 if pid is not None:
                     visible_pids.add(pid)
@@ -528,7 +538,7 @@ class Gallery:
             blocked = set()
             cached_tracks: dict[int, tuple[int, float | None, Sample | None]] = {}
             h, w = frame.shape[:2]
-            outside = camera in getattr(self, "outside_ids", {1})
+            outside = camera in getattr(self, "outside_ids", {2})
             req_samples = (self.options.references if outside else self.options.observations) if self.options else (5 if outside else 3)
 
             for person in people:

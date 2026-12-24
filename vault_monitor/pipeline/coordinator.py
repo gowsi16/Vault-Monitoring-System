@@ -91,6 +91,9 @@ class VaultSystemCoordinator:
             snapshot_config=self.config.snapshots,
             alert_manager=self.alert_manager,
         )
+        # Cross-camera matching is a core identity invariant, not an optional
+        # display feature.  Both doorway workers therefore share one gallery.
+        self.enable_cross_camera_identity()
         self.event_manager = EntryExitEventManager(
             db=self.db,
             snapshot_manager=self.snapshot_manager,
@@ -101,6 +104,8 @@ class VaultSystemCoordinator:
             multi_person_window_seconds=self.config.alerts.multi_person_window_seconds,
             rfid_enabled=(self.config.rfid_mode != "disabled"),
         )
+        from vault_monitor.events.process_verification import ProcessVerificationService
+        self.process_verification = ProcessVerificationService(self.db)
         self.event_manager.rule_engine = self.rule_engine
 
         self._last_cam_statuses: dict[int, ConnectionStatus] = {}
@@ -123,20 +128,20 @@ class VaultSystemCoordinator:
         )
 
         self.outside_validator = OutsidePolygonArrivalValidator(
-            camera_id=1,
+            camera_id=2,
             thresholds=self.config.crossing,
             keypoint_confidence=self.config.ai.keypoint_confidence,
             require_pose=self.config.ai.use_pose_for_full_body,
         )
         self.outside_line_engine = InsideLineCrossingEngine(
-            camera_id=1,
+            camera_id=2,
             thresholds=self.config.crossing,
             entry_event_type=EventType.OUTSIDE_ENTRY,
             exit_event_type=EventType.OUTSIDE_EXIT,
             segmentation_engine=self.segmentation_engine,
         )
         self.inside_line_engine = InsideLineCrossingEngine(
-            camera_id=2,
+            camera_id=1,
             thresholds=self.config.crossing,
             entry_event_type=EventType.VAULT_ENTRY,
             exit_event_type=EventType.VAULT_EXIT,
@@ -205,9 +210,9 @@ class VaultSystemCoordinator:
                 camera_id=cam_id, thresholds=self.config.crossing,
                 keypoint_confidence=self.config.ai.keypoint_confidence,
                 require_pose=self.config.ai.use_pose_for_full_body)
-            if cam_id == 1:
+            if cam_id == 2:
                 self.outside_validator, self.outside_line_engine = validator, line
-        if inside and cam_id == 2:
+        if inside and cam_id == 1:
             self.inside_line_engine = line
         w = CameraProcessingWorker(
             camera_id=cam_id,
@@ -291,7 +296,7 @@ class VaultSystemCoordinator:
         for cid in range(1, eff_count + 1):
             cam = cams.get(cid)
             default_role = (
-                CameraRole.OUTSIDE_ROOM if cid == 1 else (CameraRole.VAULT_ROOM if cid == 2 else CameraRole.GENERAL_MONITORING)
+                CameraRole.VAULT_ROOM if cid == 1 else (CameraRole.OUTSIDE_ROOM if cid == 2 else CameraRole.GENERAL_MONITORING)
             )
             role = cam.role if cam else default_role
             if role == CameraRole.OUTSIDE_ROOM:
@@ -353,6 +358,8 @@ class VaultSystemCoordinator:
 
     def enable_cross_camera_identity(self) -> None:
         """Share verified outside observations across doorway workers."""
+        if self.person_reid.cross_camera is not None:
+            return
         from vault_monitor.ai.live_gallery import Gallery
         path = self.config.paths.resolve_person_db_path()
         self.person_reid.cross_camera = Gallery(path.with_suffix(".gallery.sqlite3"))

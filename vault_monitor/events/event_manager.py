@@ -179,7 +179,7 @@ class EntryExitEventManager:
         if registry is not self.registries[camera] or run != self._active_run_id:
             return
         visible = {p.track_id for p in people}
-        if camera in getattr(self, "vault_ids", {2}):
+        if camera in getattr(self, "vault_ids", {1}):
             if registry.pending_crossings:
                 with self.event_lock:
                     if registry is self.registries[camera]:
@@ -254,7 +254,7 @@ class EntryExitEventManager:
                         )
                     ev = self._associate(name, event, profile)
                     gallery = getattr(self.person_reid, "cross_camera", None)
-                    if (gallery and ev and camera in getattr(self, "vault_ids", {2}) and not profile
+                    if (gallery and ev and camera in getattr(self, "vault_ids", {1}) and not profile
                             and event.event_type in (EventType.VAULT_ENTRY, EventType.VAULT_EXIT)
                             and gallery.contains_crossing(event.track_id, ev.timestamp, camera)):
                         registry.pending_crossings[event.track_id] = ev
@@ -281,7 +281,7 @@ class EntryExitEventManager:
                 logger.warning("Unvalidated doorway movement on camera %s track %s", camera, event.track_id)
                 return
             entering = event.direction == CrossingDirection.ENTRY
-            if camera in getattr(self, "vault_ids", {2}):
+            if camera in getattr(self, "vault_ids", {1}):
                 event.event_type = EventType.VAULT_ENTRY if entering else EventType.VAULT_EXIT
             else:
                 event.event_type = EventType.OUTSIDE_ENTRY if entering else EventType.OUTSIDE_EXIT
@@ -292,7 +292,7 @@ class EntryExitEventManager:
             with self._lock:
                 scores = sorted(((similarity(profile.sample, item["sample"]), i)
                                  for i,item in enumerate(self.candidates)
-                                 if (item["camera"] in getattr(self, "vault_ids", {2})) != (camera in getattr(self, "vault_ids", {2}))
+                                 if (item["camera"] in getattr(self, "vault_ids", {1})) != (camera in getattr(self, "vault_ids", {1}))
                                  and item["direction"] == event.direction
                                  and (getattr(self.person_reid, "cross_camera", None) is None
                                       or item["person"] == profile.number)
@@ -356,6 +356,13 @@ class EntryExitEventManager:
                 )
             return None
 
+        live_identity = (self.person_reid.get_person_for_track(crossing.camera_id, crossing.track_id)
+                         if self.person_reid is not None else None)
+        global_pid = (live_identity.get("person_id") if live_identity else None)
+        if global_pid is None and profile is not None:
+            # Legacy registry fallback is retained for deployments without the
+            # OSNet service, but the active service remains the authority.
+            global_pid = getattr(profile, "number", None)
         try:
             snapshot_path = self.snapshot_manager.capture_confirmed_snapshot(
                 frame=crossing.frame_snapshot,
@@ -367,6 +374,9 @@ class EntryExitEventManager:
                 event_status=crossing.event_status,
                 timestamp=ts,
                 dedup_key=dedup_key,
+                global_person_id=global_pid,
+                detection_confidence=crossing.confidence,
+                session_id=eff_run_id,
             )
         except (OSError, ValueError):
             logger.exception("Cannot write snapshot for %s", dedup_key)

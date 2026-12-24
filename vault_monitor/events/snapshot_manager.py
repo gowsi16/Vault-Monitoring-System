@@ -56,6 +56,9 @@ class SnapshotCaptureManager:
         dedup_key: str,
         rfid_tag_id: str | None = None,
         snapshot_time: datetime | None = None,
+        global_person_id: int | None = None,
+        detection_confidence: float | None = None,
+        session_id: int | str | None = None,
     ) -> str | None:
         """Save the original camera frame for a confirmed crossing event; skip uncertain/duplicate events."""
         if self.is_capture_enabled is not None and not self.is_capture_enabled():
@@ -78,8 +81,16 @@ class SnapshotCaptureManager:
             if dedup_key in self._captured_keys:
                 return None
 
-        date_folder = timestamp.strftime("%Y-%m-%d")
-        cam_folder = self.snapshots_root / date_folder / f"cam_{camera_id}"
+        # Person-scoped session layout prevents tracker-ID collisions and makes
+        # entry/exit evidence belong to the same global identity.
+        if global_person_id is not None and event_type in (EventType.VAULT_ENTRY, EventType.VAULT_EXIT,
+                                                            EventType.OUTSIDE_ENTRY, EventType.OUTSIDE_EXIT):
+            session_slug = f"Session_{session_id}" if session_id is not None else f"Session_{timestamp.strftime('%Y%m%d_%H%M%S')}"
+            cam_folder = (self.snapshots_root / session_slug / f"Person_{int(global_person_id)}"
+                          / ("Entry" if event_type in (EventType.VAULT_ENTRY, EventType.OUTSIDE_ENTRY) else "Exit"))
+        else:
+            date_folder = timestamp.strftime("%Y-%m-%d")
+            cam_folder = self.snapshots_root / date_folder / f"cam_{camera_id}"
         cam_folder.mkdir(parents=True, exist_ok=True)
 
         ts_slug = timestamp.strftime("%H%M%S_%f")[:-3]
@@ -100,6 +111,10 @@ class SnapshotCaptureManager:
         meta.add_text("CameraName", camera_name)
         meta.add_text("TrackID", str(track_id))
         meta.add_text("EventType", event_type.value)
+        if global_person_id is not None:
+            meta.add_text("GlobalPersonID", str(int(global_person_id)))
+        if detection_confidence is not None:
+            meta.add_text("DetectionConfidence", f"{float(detection_confidence):.4f}")
         if rfid_tag_id:
             meta.add_text("RFIDTagID", rfid_tag_id)
         # Publish only a complete PNG. Reserve the key only after the rename succeeds,
@@ -179,6 +194,18 @@ class SnapshotCaptureManager:
             cam_dirs = sorted(d_dir.iterdir())
             for c_dir in cam_dirs:
                 if not c_dir.is_dir():
+                    continue
+                # Session/Person/Entry|Exit layout used by global-ID events.
+                if c_dir.name.startswith("Person_"):
+                    event_dirs = [p for p in c_dir.iterdir() if p.is_dir()]
+                    for event_dir in event_dirs:
+                        for img_file in sorted(event_dir.glob("*.png"), reverse=True):
+                            meta = self.read_snapshot_metadata(str(img_file))
+                            if camera_id is not None and meta.get("CameraID") != str(camera_id):
+                                continue
+                            results.append({"path": str(img_file), "filename": img_file.name,
+                                            "date": d_dir.name, "camera_folder": event_dir.name,
+                                            "metadata": meta})
                     continue
                 if camera_id is not None and c_dir.name != f"cam_{camera_id}":
                     continue

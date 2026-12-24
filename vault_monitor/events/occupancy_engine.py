@@ -165,10 +165,10 @@ class OccupancyMonitoringEngine:
         with self._lock:
             self._live_tracks[camera_id] = list(tracked)
             self._has_polygon[camera_id] = has_polygon
-            if camera_id in getattr(self, "outside_ids", {1}):
+            if camera_id in getattr(self, "outside_ids", {2}):
                 self._approaching_vault_count = sum(
                     1
-                    for cid in tuple(getattr(self, "outside_ids", {1}))
+                    for cid in tuple(getattr(self, "outside_ids", {2}))
                     for p in self._live_tracks.get(cid, [])
                     if p.crossing_state
                     in (
@@ -180,7 +180,7 @@ class OccupancyMonitoringEngine:
                         CrossingState.EVENT_REGISTERED,
                     )
                 )
-            elif camera_id in getattr(self, "vault_ids", {2}):
+            elif camera_id in getattr(self, "vault_ids", {1}):
                 for p in tracked:
                     self._cam2_track_last_seen[camera_id, p.track_id] = now_m
                 # Keep dictionary bounded
@@ -366,7 +366,7 @@ class OccupancyMonitoringEngine:
             active = self.db.get_active_sessions(run_id=self._active_run_id)
             ext_limit = self.thresholds.extended_stay_seconds
             interruption_limit = max(1.0, float(self.thresholds.tracking_interruption_seconds))
-            visible_cam2 = {(cid, p.track_id) for cid in tuple(getattr(self, "vault_ids", {2}))
+            visible_cam2 = {(cid, p.track_id) for cid in tuple(getattr(self, "vault_ids", {1}))
                             for p in self._live_tracks.get(cid, [])}
 
             for sess in active:
@@ -455,8 +455,8 @@ class OccupancyMonitoringEngine:
             eff_run_id = self._display_run_id
             active_sessions = self.db.get_active_sessions(run_id=eff_run_id)
             session_by_tid = {(s.camera_id, s.track_id): s for s in active_sessions}
-            cam1_tracks = [p for cid in tuple(getattr(self, "outside_ids", {1})) for p in self._live_tracks.get(cid, [])]
-            cam2_tracks = [p for cid in tuple(getattr(self, "vault_ids", {2})) for p in self._live_tracks.get(cid, [])]
+            cam1_tracks = [p for cid in tuple(getattr(self, "outside_ids", {2})) for p in self._live_tracks.get(cid, [])]
+            cam2_tracks = [p for cid in tuple(getattr(self, "vault_ids", {1})) for p in self._live_tracks.get(cid, [])]
             cam1_zone_tracks = [
                 p for p in cam1_tracks
                 if (p.room_visible if p.room_visible is not None else
@@ -494,7 +494,7 @@ class OccupancyMonitoringEngine:
             ]
             all_live_tracks: list[TrackedPerson] = []
             for cid in sorted(self._live_tracks.keys()):
-                if cid in getattr(self, "outside_ids", {1}) or cid in getattr(self, "vault_ids", {2}):
+                if cid in getattr(self, "outside_ids", {2}) or cid in getattr(self, "vault_ids", {1}):
                     all_live_tracks.extend(self._live_tracks.get(cid, []))
             live_details: list[dict[str, Any]] = []
             for p in all_live_tracks:

@@ -58,7 +58,7 @@ def format_activity_message(person_label: str, activity_status: str, camera_id: 
         else "UNCERTAIN"
     )
     if activity_status == ActivityStatus.PERSON_DETECTED.value:
-        cam_side = "outside camera" if camera_id == 1 else "inside camera"
+        cam_side = "inside camera" if camera_id == 1 else "entrance camera"
         return f"{subject} detected by {cam_side}."
     if activity_status == ActivityStatus.APPROACHING_VAULT.value:
         return f"{subject} is approaching the vault entrance."
@@ -585,7 +585,7 @@ class PermanentPersonReIDService:
             return
 
         if self.cross_camera is not None:
-            self.cross_camera.outside_ids = getattr(self, "outside_ids", {1})
+            self.cross_camera.outside_ids = getattr(self, "outside_ids", {2})
             answers = self.cross_camera.process(self, camera_id, tracked_persons, frame_bgr, now_dt, run_id)
             with self._lock:
                 self.verified_samples[camera_id] = answers
@@ -711,7 +711,7 @@ class PermanentPersonReIDService:
                 pid = mapped[0] if mapped else None
                 label = mapped[1] if mapped else "UNCERTAIN"
                 act_status = p.activity_status or (
-                    ActivityStatus.PERSON_DETECTED.value if camera_id in getattr(self, "outside_ids", {1}) else ActivityStatus.OUTSIDE_VAULT.value
+                    ActivityStatus.PERSON_DETECTED.value if camera_id in getattr(self, "outside_ids", {2}) else ActivityStatus.OUTSIDE_VAULT.value
                 )
                 loc_status = p.location_status or LocationStatus.OUTSIDE.value
                 msg = format_activity_message(label, act_status, camera_id)
@@ -1676,7 +1676,7 @@ class PermanentPersonReIDService:
             prefix=f"det_c{camera_id}_t{person.track_id}_{ts_slug}",
         )
         det_snap_path = assets["best_snapshot_path"]
-        default_status = "INSIDE" if (session is not None or (camera_id not in getattr(self, "outside_ids", {1}) and person.crossing_state == CrossingState.INSIDE)) else "OUTSIDE"
+        default_status = "INSIDE" if (session is not None or (camera_id not in getattr(self, "outside_ids", {2}) and person.crossing_state == CrossingState.INSIDE)) else "OUTSIDE"
         updated_status = default_status
 
         if verif_status == "NEW_PERSON_REGISTERED":
